@@ -53,17 +53,17 @@ Claude Code 与 Codex CLI 的本地分层备份：大体积 session 日志使用
 | 来源 | 纳入内容 |
 |---|---|
 | `~/.claude.json` | Claude Code 全局配置与当前状态 |
-| `~/.claude/` | `.mcp.json`、`.superclaude-metadata.json`、`CLAUDE.md`、各类 `settings*.json`、`MODE_*.md`、`MCP_*.md`、repo-map/statusline/wrapper 配置 |
-| `~/.claude/` 目录 | `agents`、`commands`、`hooks`、`output-styles`、`rules-zh`、`scripts`、`skills`、`.omx`、`.spec-workflow`、`ccline`、`memory` |
-| Claude plugins | blocklist/config/installed/`known_marketplaces.json` 注册信息与 `plugins/data`；不含 cache 和 marketplace 工作副本 |
-| `~/.codex/` | `config.toml`、`AGENTS.md`、`auth.json`、`hooks.json`、OIS/version/GSD 配置 |
-| `~/.codex/` 目录 | `agents`、`commands`、`hooks`、`prompts`、`rules`、`skills`、`skills.disabled`、`.omx`、`get-shit-done`、`memories` |
+| `~/.claude/` | `.mcp.json`、`CLAUDE.md`、`settings.json`、`settings.local.json` |
+| `~/.claude/` 目录 | `agents`、`commands`、`hooks`、`output-styles`、`rules`、`scripts`、`skills`、`memory` |
+| Claude plugins | `blocklist.json`、`config.json`、`installed_plugins.json`、`known_marketplaces.json` 与 `plugins/data`；不含 cache 和 marketplace 工作副本 |
+| `~/.codex/` | `config.toml`、`AGENTS.md`、`auth.json`、`hooks.json`、`version.json` |
+| `~/.codex/` 目录 | `agents`、`commands`、`hooks`、`prompts`、`rules`、`skills`、`skills.disabled`、`memories` |
 | Codex automations | 仅各 automation 的 `automation.toml`，不含 `.venv` |
 | `~/.agents/` | `.skill-lock.json`、`skills`、`plugins` |
 
-目录内统一排除 `.git`、`.venv`、`node_modules`、Python/测试缓存和特殊文件。普通软链保留链接文本但不跟随目标，因此指向白名单外部的软链恢复后可能失效。
+白名单外的第三方专用配置、包装脚本和运行态目录不会自动纳入。白名单目录内统一排除 `.git`、`.venv`、`node_modules`、Python/测试缓存和特殊文件。普通软链保留链接文本但不跟随目标，因此指向白名单外部的软链恢复后可能失效。
 
-2026-08-31 的实机验收基线：最新快照包含 2,108 个普通文件，逻辑大小约 63 MiB；5 个历史版本经硬链接复用后总占用约 68 MiB。无变化扫描约 3 秒，完整 SHA-256 校验约 0.5 秒。这个数据只用于说明量级，实际耗时随文件数量和磁盘状态变化。
+典型环境快照由数千个小文件组成，逻辑大小通常为几十 MiB；历史版本通过硬链接复用未变化文件。实际容量和耗时取决于白名单内的文件数量与磁盘状态。
 
 ## 目录结构
 

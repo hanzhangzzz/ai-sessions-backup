@@ -253,7 +253,7 @@ sync_environment_automations() {
 }
 
 populate_environment_snapshot() {
-  local candidate="$1" name path
+  local candidate="$1" name
 
   preserve_environment_root_mode "$CLAUDE_SRC" "$candidate/home/.claude"
   preserve_environment_root_mode "$CODEX_SRC" "$candidate/home/.codex"
@@ -263,18 +263,11 @@ populate_environment_snapshot() {
 
   sync_environment_item "$CLAUDE_ROOT_JSON" ".claude.json" "$candidate/home"
   for name in \
-    .mcp.json .superclaude-metadata.json CLAUDE.md settings.json settings.local.json settings-c.json \
-    settings-lanes.json settings.json.glm settings.json.minimax repo-map.config.json \
-    statusline-command.sh ccline-with-model.sh claude-with-notify.sh; do
+    .mcp.json CLAUDE.md settings.json settings.local.json; do
     sync_environment_item "$CLAUDE_SRC/$name" ".claude/$name" "$candidate/home"
   done
-  for path in "$CLAUDE_SRC"/MODE_*.md "$CLAUDE_SRC"/MCP_*.md; do
-    [ -e "$path" ] || [ -L "$path" ] || continue
-    sync_environment_item "$path" ".claude/$(basename "$path")" "$candidate/home"
-  done
   for name in \
-    agents commands hooks output-styles rules-zh scripts skills \
-    .omx .spec-workflow ccline memory; do
+    agents commands hooks output-styles rules scripts skills memory; do
     sync_environment_item "$CLAUDE_SRC/$name" ".claude/$name" "$candidate/home"
   done
   for name in blocklist.json config.json installed_plugins.json known_marketplaces.json; do
@@ -283,13 +276,11 @@ populate_environment_snapshot() {
   sync_environment_item "$CLAUDE_SRC/plugins/data" ".claude/plugins/data" "$candidate/home"
 
   for name in \
-    config.toml AGENTS.md auth.json hooks.json ois_asset_upload.yaml version.json \
-    gsd-file-manifest.json; do
+    config.toml AGENTS.md auth.json hooks.json version.json; do
     sync_environment_item "$CODEX_SRC/$name" ".codex/$name" "$candidate/home"
   done
   for name in \
-    agents commands hooks prompts rules skills skills.disabled \
-    .omx get-shit-done memories; do
+    agents commands hooks prompts rules skills skills.disabled memories; do
     sync_environment_item "$CODEX_SRC/$name" ".codex/$name" "$candidate/home"
   done
   sync_environment_automations "$candidate"

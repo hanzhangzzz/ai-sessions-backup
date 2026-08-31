@@ -73,16 +73,20 @@ mkdir -p \
   "$CLAUDE_TEST_SRC/projects/-work" \
   "$CLAUDE_TEST_SRC/agents" \
   "$CLAUDE_TEST_SRC/hooks" \
+  "$CLAUDE_TEST_SRC/rules" \
   "$CLAUDE_TEST_SRC/skills/local-skill" \
   "$CLAUDE_TEST_SRC/skills/local-skill/.git" \
   "$CLAUDE_TEST_SRC/skills/local-skill/__pycache__" \
+  "$CLAUDE_TEST_SRC/.third-party-tool" \
   "$CLAUDE_TEST_SRC/plugins/data/plugin-state" \
   "$CLAUDE_TEST_SRC/plugins/cache/large-plugin" \
   "$CODEX_TEST_SRC/sessions/2026/08/31" \
   "$CODEX_TEST_SRC/archived_sessions" \
   "$CODEX_TEST_SRC/agents" \
   "$CODEX_TEST_SRC/hooks" \
+  "$CODEX_TEST_SRC/rules" \
   "$CODEX_TEST_SRC/skills/codex-skill" \
+  "$CODEX_TEST_SRC/third-party-runtime" \
   "$CODEX_TEST_SRC/automations/daily/.venv" \
   "$CODEX_TEST_SRC/memories" \
   "$CODEX_TEST_SRC/vendor_imports/skills/.git" \
@@ -104,10 +108,14 @@ printf '%s\n' '{"display":"codex history"}' > "$CODEX_TEST_SRC/history.jsonl"
 printf '%s\n' '{"id":"codex index"}' > "$CODEX_TEST_SRC/session_index.jsonl"
 printf '%s\n' '{"theme":"dark"}' > "$CLAUDE_ROOT_TEST_JSON"
 printf '%s\n' '{"enabledPlugins":{}}' > "$CLAUDE_TEST_SRC/settings.json"
+printf '%s\n' '{"permissions":{}}' > "$CLAUDE_TEST_SRC/settings.local.json"
 printf '%s\n' '{"mcpServers":{}}' > "$CLAUDE_TEST_SRC/.mcp.json"
-printf '%s\n' '{"framework":"superclaude"}' > "$CLAUDE_TEST_SRC/.superclaude-metadata.json"
+printf '%s\n' '# Global instructions' > "$CLAUDE_TEST_SRC/CLAUDE.md"
 printf '%s\n' 'claude agent' > "$CLAUDE_TEST_SRC/agents/reviewer.md"
 printf '%s\n' '#!/bin/sh' > "$CLAUDE_TEST_SRC/hooks/guard.sh"
+printf '%s\n' 'generic rule' > "$CLAUDE_TEST_SRC/rules/general.md"
+printf '%s\n' '{"private":true}' > "$CLAUDE_TEST_SRC/private-tool.json"
+printf '%s\n' 'private state' > "$CLAUDE_TEST_SRC/.third-party-tool/state"
 printf '%s\n' 'claude skill' > "$CLAUDE_TEST_SRC/skills/local-skill/SKILL.md"
 printf '%s\n' 'git metadata must not be copied' > "$CLAUDE_TEST_SRC/skills/local-skill/.git/config"
 printf '%s\n' 'bytecode must not be copied' > "$CLAUDE_TEST_SRC/skills/local-skill/__pycache__/helper.pyc"
@@ -116,9 +124,14 @@ printf '%s\n' '{"plugins":{}}' > "$CLAUDE_TEST_SRC/plugins/installed_plugins.jso
 printf '%s\n' 'plugin state' > "$CLAUDE_TEST_SRC/plugins/data/plugin-state/state.txt"
 printf '%s\n' 'codex skill' > "$CODEX_TEST_SRC/skills/codex-skill/SKILL.md"
 printf '%s\n' 'model = "test"' > "$CODEX_TEST_SRC/config.toml"
+printf '%s\n' '# Codex instructions' > "$CODEX_TEST_SRC/AGENTS.md"
 printf '%s\n' '{"tokens":"sensitive"}' > "$CODEX_TEST_SRC/auth.json"
+printf '%s\n' '{"version":"test"}' > "$CODEX_TEST_SRC/version.json"
 printf '%s\n' 'codex agent' > "$CODEX_TEST_SRC/agents/reviewer.md"
 printf '%s\n' '#!/bin/sh' > "$CODEX_TEST_SRC/hooks/guard.sh"
+printf '%s\n' 'generic rule' > "$CODEX_TEST_SRC/rules/general.md"
+printf '%s\n' 'private config' > "$CODEX_TEST_SRC/private-service.yaml"
+printf '%s\n' 'private runtime' > "$CODEX_TEST_SRC/third-party-runtime/state"
 printf '%s\n' 'name = "daily"' > "$CODEX_TEST_SRC/automations/daily/automation.toml"
 printf '%s\n' 'venv must not be copied' > "$CODEX_TEST_SRC/automations/daily/.venv/cache.bin"
 printf '%s\n' 'memory note' > "$CODEX_TEST_SRC/memories/note.md"
@@ -168,9 +181,13 @@ assert_not_file "$ENV_LATEST/.claude/projects/-work/$(basename "$CLAUDE_LOG")"
 
 # 白名单覆盖恢复工作环境所需的附加层，同时排除可重装/运行态目录。
 assert_same "$CLAUDE_TEST_SRC/.mcp.json" "$ENV_LATEST/.claude/.mcp.json"
-assert_same "$CLAUDE_TEST_SRC/.superclaude-metadata.json" "$ENV_LATEST/.claude/.superclaude-metadata.json"
+assert_same "$CLAUDE_TEST_SRC/CLAUDE.md" "$ENV_LATEST/.claude/CLAUDE.md"
+assert_same "$CLAUDE_TEST_SRC/settings.local.json" "$ENV_LATEST/.claude/settings.local.json"
 assert_same "$CLAUDE_TEST_SRC/agents/reviewer.md" "$ENV_LATEST/.claude/agents/reviewer.md"
 assert_same "$CLAUDE_TEST_SRC/hooks/guard.sh" "$ENV_LATEST/.claude/hooks/guard.sh"
+assert_same "$CLAUDE_TEST_SRC/rules/general.md" "$ENV_LATEST/.claude/rules/general.md"
+assert_not_file "$ENV_LATEST/.claude/private-tool.json"
+assert_not_file "$ENV_LATEST/.claude/.third-party-tool/state"
 assert_not_file "$ENV_LATEST/.claude/skills/local-skill/.git/config"
 assert_not_file "$ENV_LATEST/.claude/skills/local-skill/__pycache__/helper.pyc"
 [ ! -p "$ENV_LATEST/.claude/skills/local-skill/runtime.pipe" ] \
@@ -178,10 +195,15 @@ assert_not_file "$ENV_LATEST/.claude/skills/local-skill/__pycache__/helper.pyc"
 assert_same "$CLAUDE_TEST_SRC/plugins/installed_plugins.json" "$ENV_LATEST/.claude/plugins/installed_plugins.json"
 assert_same "$CLAUDE_TEST_SRC/plugins/data/plugin-state/state.txt" "$ENV_LATEST/.claude/plugins/data/plugin-state/state.txt"
 assert_same "$CODEX_TEST_SRC/config.toml" "$ENV_LATEST/.codex/config.toml"
+assert_same "$CODEX_TEST_SRC/AGENTS.md" "$ENV_LATEST/.codex/AGENTS.md"
 assert_same "$CODEX_TEST_SRC/auth.json" "$ENV_LATEST/.codex/auth.json"
+assert_same "$CODEX_TEST_SRC/version.json" "$ENV_LATEST/.codex/version.json"
 assert_same "$CODEX_TEST_SRC/agents/reviewer.md" "$ENV_LATEST/.codex/agents/reviewer.md"
+assert_same "$CODEX_TEST_SRC/rules/general.md" "$ENV_LATEST/.codex/rules/general.md"
 assert_same "$CODEX_TEST_SRC/automations/daily/automation.toml" "$ENV_LATEST/.codex/automations/daily/automation.toml"
 assert_same "$CODEX_TEST_SRC/memories/note.md" "$ENV_LATEST/.codex/memories/note.md"
+assert_not_file "$ENV_LATEST/.codex/private-service.yaml"
+assert_not_file "$ENV_LATEST/.codex/third-party-runtime/state"
 assert_same "$AGENTS_TEST_SRC/.skill-lock.json" "$ENV_LATEST/.agents/.skill-lock.json"
 assert_same "$AGENTS_TEST_SRC/plugins/shared-plugin/plugin.txt" "$ENV_LATEST/.agents/plugins/shared-plugin/plugin.txt"
 assert_not_file "$ENV_LATEST/.codex/automations/daily/.venv/cache.bin"
