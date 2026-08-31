@@ -46,6 +46,25 @@ Claude Code 与 Codex CLI 的本地分层备份：大体积 session 日志使用
 - `latest` 校验失败时拒绝恢复；恢复默认只预览，不会直接改写 HOME。
 - `--apply` 不删除目标中的额外文件、不修改 HOME 根目录权限，并把将被覆盖的原文件保存到 `pre-restore/`。
 
+## 环境附加层白名单
+
+环境快照不是对三个工具目录的整目录镜像，而是以下恢复白名单：
+
+| 来源 | 纳入内容 |
+|---|---|
+| `~/.claude.json` | Claude Code 全局配置与当前状态 |
+| `~/.claude/` | `.mcp.json`、`.superclaude-metadata.json`、`CLAUDE.md`、各类 `settings*.json`、`MODE_*.md`、`MCP_*.md`、repo-map/statusline/wrapper 配置 |
+| `~/.claude/` 目录 | `agents`、`commands`、`hooks`、`output-styles`、`rules-zh`、`scripts`、`skills`、`.omx`、`.spec-workflow`、`ccline`、`memory` |
+| Claude plugins | blocklist/config/installed/`known_marketplaces.json` 注册信息与 `plugins/data`；不含 cache 和 marketplace 工作副本 |
+| `~/.codex/` | `config.toml`、`AGENTS.md`、`auth.json`、`hooks.json`、OIS/version/GSD 配置 |
+| `~/.codex/` 目录 | `agents`、`commands`、`hooks`、`prompts`、`rules`、`skills`、`skills.disabled`、`.omx`、`get-shit-done`、`memories` |
+| Codex automations | 仅各 automation 的 `automation.toml`，不含 `.venv` |
+| `~/.agents/` | `.skill-lock.json`、`skills`、`plugins` |
+
+目录内统一排除 `.git`、`.venv`、`node_modules`、Python/测试缓存和特殊文件。普通软链保留链接文本但不跟随目标，因此指向白名单外部的软链恢复后可能失效。
+
+2026-08-31 的实机验收基线：最新快照包含 2,108 个普通文件，逻辑大小约 63 MiB；5 个历史版本经硬链接复用后总占用约 68 MiB。无变化扫描约 3 秒，完整 SHA-256 校验约 0.5 秒。这个数据只用于说明量级，实际耗时随文件数量和磁盘状态变化。
+
 ## 目录结构
 
 ```text
@@ -99,6 +118,15 @@ curl -fsSL https://raw.githubusercontent.com/hanzhangzzz/ai-sessions-backup/main
 
 依赖 macOS、Bash 3.2+、系统自带 `rsync`、`bsdtar` 与 `shasum`。
 
+如果希望恢复脚本与备份数据位于同一保留路径，可显式安装到备份根目录：
+
+```bash
+BACKUP_ROOT="$HOME/Backups/ai-sessions" \
+  ./install.sh --target "$HOME/Backups/ai-sessions"
+```
+
+这样在 `~/.claude`、`~/.codex` 或原仓库被误删后，仍可直接使用 `~/Backups/ai-sessions/bin/backup-ai-sessions.sh`。这不会改变“同盘副本无法抵御整盘损坏”的边界。
+
 ## 命令
 
 ```bash
@@ -144,6 +172,8 @@ curl -fsSL https://raw.githubusercontent.com/hanzhangzzz/ai-sessions-backup/main
 
 ## 搜索与恢复
 
+### Session 搜索与单文件恢复
+
 搜索：
 
 ```bash
@@ -158,7 +188,9 @@ rg -n "关键词" ~/Backups/ai-sessions/session-logs
 
 恢复单个 session 时，把对应 JSONL 复制回原工具的相对路径。恢复前先退出对应 CLI，并保留当前文件副本；脚本不会自动批量覆盖仍在写入的 session。
 
-恢复配置与 skills 时，先退出 Claude Code 和 Codex，再执行：
+### 配置与 skills 恢复
+
+先退出 Claude Code 和 Codex，再执行：
 
 ```bash
 # 先校验备份并只读预览差异
@@ -170,6 +202,26 @@ rg -n "关键词" ~/Backups/ai-sessions/session-logs
 ```
 
 恢复不会删除 HOME 中快照没有的文件。被覆盖的当前文件会自动保存到 `environment/pre-restore/<恢复时间>/`。CLI 二进制和插件缓存不在备份内；`environment/latest/manifest.txt` 记录备份时可检测到的版本，必要时据此重新安装。登录凭证即使恢复，也可能因过期或服务端撤销而需要重新登录。外部软链目标未备份，恢复后允许保持失效。
+
+### 工具目录被清空后的恢复清单
+
+假设备份根目录仍然存在：
+
+1. 从 `environment/latest/manifest.txt` 查看备份时的 Claude/Codex 版本，必要时重新安装 CLI；本工具不备份二进制。
+2. 使用备份根目录内的脚本，或重新 clone 本仓库取得脚本。
+3. 运行 `verify-environment`，校验失败时停止，不执行恢复。
+4. 运行 `restore-environment` 查看只读差异。
+5. 退出两个 CLI 后运行 `restore-environment --apply`。
+6. 重新启动 CLI，检查 MCP、hooks、agents、skills 和 automations；失效凭证重新登录，外部软链按需重建。
+
+按上面的同路径安装方式，完整命令是：
+
+```bash
+RECOVERY_SCRIPT="$HOME/Backups/ai-sessions/bin/backup-ai-sessions.sh"
+"$RECOVERY_SCRIPT" verify-environment
+"$RECOVERY_SCRIPT" restore-environment
+"$RECOVERY_SCRIPT" restore-environment --apply
+```
 
 ## 边界
 
