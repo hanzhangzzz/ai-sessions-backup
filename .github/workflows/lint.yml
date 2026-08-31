@@ -9,12 +9,15 @@ permissions:
   contents: read
 
 jobs:
-  bash-syntax:
-    name: bash 语法门禁
-    runs-on: ubuntu-latest
+  test:
+    name: bash 语法 + 分层备份对抗测试
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: bash -n(语法检查,不执行)
         run: |
           bash -n bin/backup-ai-sessions.sh
           bash -n install.sh
+          bash -n tests/test_backup.sh
+      - name: session 与环境恢复对抗测试
+        run: tests/test_backup.sh

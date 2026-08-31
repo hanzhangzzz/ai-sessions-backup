@@ -1,343 +1,772 @@
 #!/usr/bin/env bash
-# =============================================================================
-# AI Sessions Backup — Claude Code + Codex CLI
+# AI Sessions Backup — Claude Code + Codex CLI 的 session 与可恢复环境备份
 #
-# 两层数据:
-#   mirror/        增量镜像,永远是最新全量(恢复"整体最新态"用)
-#   archives/by-week/  按文件 mtime 的 ISO 周切分的归档,append-only 永久保留
-#
-# 归档能力(用户要求:全量扫描 + 增量更新 + 按周 + 历史不丢):
-#   backfill   全量扫描 mirror,按 mtime 周生成/合并归档(首次冷启动用)
-#   run        同步 mirror(claude/codex/agents)后全量重扫 by-week
-#   append-only  归档只增不删:源/Claude 清理后,旧归档解压+叠加当前重打包,被删文件永久保留
-#   幂等       每个周归档旁存 .meta(该周文件集 mtime+路径 的 md5),未变化则跳过
-#
-# 自适应 rsync:
-#   - 优先 /opt/homebrew/bin/rsync(GNU)→ 启用 --link-dest 硬链接日快照
-#   - 回退系统 openrsync(--link-dest 有 bug)→ 跳过日快照,靠 by-week 归档兜历史
-#
-# 用法:
-#   backup-ai-sessions.sh backfill   # 首次:全量按周回填所有历史归档
-#   backup-ai-sessions.sh run        # 日常:同步镜像 + 重建当周归档(默认)
-#   backup-ai-sessions.sh dry-run
-#   backup-ai-sessions.sh status
-#   backup-ai-sessions.sh install-launchd | kick | uninstall-launchd
-#   backup-ai-sessions.sh cleanup-legacy  # 删除旧的全量快照(迁移后用)
-#
-# 含 auth.json(登录态),目录与归档均收紧权限,请妥善保管备份盘
-# =============================================================================
+# 设计不变量:
+#   1. session 与环境分层存放；环境层只复制明确白名单，不复制缓存或运行时。
+#   2. session JSONL 按 append-only 日志处理；源端删除/缩短都不传播到备份。
+#   3. 日常 run 不打包、不压缩、不做 checksum 全盘扫描。
+#   4. backfill 只用于一次性吸收旧目录和旧版 by-week tar.gz，且逐包留检查点。
 set -euo pipefail
+umask 077
 
-# ----------------------------- 配置区 -----------------------------------------
 BACKUP_ROOT="${BACKUP_ROOT:-$HOME/Backups/ai-sessions}"
-MIRROR="$BACKUP_ROOT/mirror"
-ARCHIVES="$BACKUP_ROOT/archives"
-BY_WEEK_DIR="$ARCHIVES/by-week"
-SNAPSHOTS="$BACKUP_ROOT/snapshots"
-LOG_DIR="$BACKUP_ROOT/logs"
+STORE="${STORE:-$BACKUP_ROOT/session-logs}"
+ENVIRONMENT_DIR="${ENVIRONMENT_DIR:-$BACKUP_ROOT/environment}"
+STATE_DIR="${STATE_DIR:-$BACKUP_ROOT/state}"
+LOG_DIR="${LOG_DIR:-$BACKUP_ROOT/logs}"
 
-RETAIN_SNAPSHOT_DAYS="${RETAIN_SNAPSHOT_DAYS:-30}"
-ENABLE_SNAPSHOT="${ENABLE_SNAPSHOT:-1}"   # 设 0 可强制关闭日快照
+CLAUDE_SRC="${CLAUDE_SRC:-$HOME/.claude}"
+CODEX_SRC="${CODEX_SRC:-$HOME/.codex}"
+AGENTS_SRC="${AGENTS_SRC:-$HOME/.agents}"
+CLAUDE_ROOT_JSON="${CLAUDE_ROOT_JSON:-$HOME/.claude.json}"
+RESTORE_HOME="${RESTORE_HOME:-$HOME}"
+LEGACY_MIRROR="${LEGACY_MIRROR:-$BACKUP_ROOT/mirror}"
+LEGACY_BY_WEEK_DIR="${LEGACY_BY_WEEK_DIR:-$BACKUP_ROOT/archives/by-week}"
 
 DATE="$(date +%Y-%m-%d)"
-ISO_WEEK="$(date +%G-W%V)"               # macOS date 支持 ISO 周
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 LOG_FILE="$LOG_DIR/backup-$DATE.log"
-
-# launchd(推荐,优于 cron):唤醒后会补跑错过的任务
 LABEL="${LABEL:-com.$(id -un).ai-sessions-backup}"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+PLIST="${PLIST:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 
-# 源
-CLAUDE_SRC="$HOME/.claude"
-CODEX_SRC="$HOME/.codex"
-AGENTS_SRC="$HOME/.agents"            # skills symlink 目标(.claude/skills/* 多指向此);换机恢复不断裂
-CLAUDE_ROOT_JSON="$HOME/.claude.json"    # Claude Code 主配置(位于 home 根)
-
-# 排除清单:可重建 / 巨体积 / 运行态缓存
-CLAUDE_EXCLUDES=(
-  "plugins/" "cache/" "paste-cache/"
-  "idle_state/" "session-env/"
-  "backups/" "telemetry/" "debug/"      # 注:backup/(单数)= Claude 历史安全网,已纳入不排除
-  ".DS_Store" "*/.DS_Store"
-  "node_modules" "*/node_modules"
-  "shell-snapshots/"              # 运行态 shell 快照,可重建;且扫到一半消失会触发 rsync 竞态
-  ".git/" "*/.git/" "*.sock" "*.ipc" "*.pid"
-)
-CODEX_EXCLUDES=(
-  "logs_2.sqlite" "logs_2.sqlite-wal" "logs_2.sqlite-shm"
-  "worktrees/" "computer-use/" "generated_images/"
-  "cache/" "browser/" "node_repl/" "pets/" "process_manager/"
-  "tmp/" ".tmp/" "models_cache.json"
-  "shell_snapshots/"              # 运行态 shell 快照,可重建;且扫到一半消失会触发 rsync 竞态
-  ".DS_Store" "*/.DS_Store"
-  ".git/" "*/.git/" "*.sock" "*.ipc" "*.pid"
-)
-AGENTS_EXCLUDES=(
-  ".DS_Store" "*/.DS_Store"
-  "node_modules" "*/node_modules"
-  ".git/" "*/.git/" "*.sock" "*.ipc" "*.pid"
+RSYNC_BIN="${RSYNC_BIN:-}"
+TAR_BIN="${TAR_BIN:-tar}"
+ACTIVE_GRACE_SECONDS="${ACTIVE_GRACE_SECONDS:-300}"
+LOCK_DIR="$STATE_DIR/run.lock"
+LOCK_HELD=0
+ACTIVE_TEMP=""
+ENV_PREVIOUS_HOME=""
+ENV_RSYNC_FILTER_ARGS=(
+  --no-specials
+  --no-devices
+  --exclude='.git/'
+  --exclude='.venv/'
+  --exclude='node_modules/'
+  --exclude='__pycache__/'
+  --exclude='.pytest_cache/'
+  --exclude='.mypy_cache/'
+  --exclude='.ruff_cache/'
+  --exclude='.cache/'
+  --exclude='*.pyc'
 )
 
-# ----------------------------- rsync 探测 -------------------------------------
 pick_rsync() {
-  for c in /opt/homebrew/bin/rsync /usr/local/bin/rsync; do
-    if [ -x "$c" ]; then RSYNC_BIN="$c"; return; fi
+  if [ -n "$RSYNC_BIN" ]; then
+    [ -x "$RSYNC_BIN" ] || { echo "不可执行的 RSYNC_BIN: $RSYNC_BIN" >&2; exit 1; }
+    return
+  fi
+  for candidate in /opt/homebrew/bin/rsync /usr/local/bin/rsync /usr/bin/rsync; do
+    if [ -x "$candidate" ]; then
+      RSYNC_BIN="$candidate"
+      return
+    fi
   done
-  RSYNC_BIN="$(command -v rsync)"
+  echo "未找到 rsync" >&2
+  exit 1
 }
-RSYNC_BIN=""; pick_rsync
-is_gnu_rsync() {
-  local v; v="$("$RSYNC_BIN" --version 2>/dev/null | head -1 || true)"
-  echo "$v" | grep -qi "^rsync " && ! echo "$v" | grep -qi "openrsync"
-}
-snapshot_enabled() { [ "$ENABLE_SNAPSHOT" = "1" ] && is_gnu_rsync; }
+pick_rsync
 
-# ----------------------------- 工具函数 ---------------------------------------
-log()  { echo "[$(date '+%F %T')] $*" | tee -a "$LOG_FILE" >&2 || true; }
-fail() { log "❌ 错误: $*"; exit 1; }
+log() {
+  mkdir -p "$LOG_DIR"
+  printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG_FILE" >&2
+}
+
+fail() {
+  log "错误: $*"
+  exit 1
+}
 
 ensure_dirs() {
-  for d in "$MIRROR" "$SNAPSHOTS/claude-code" "$SNAPSHOTS/codex-cli" \
-           "$ARCHIVES" "$BY_WEEK_DIR" "$LOG_DIR"; do
-    mkdir -p "$d"
-  done
-  chmod 700 "$BACKUP_ROOT" "$MIRROR" "$SNAPSHOTS" "$ARCHIVES" "$BY_WEEK_DIR" 2>/dev/null || true
-}
-write_excludes() {
-  local out="$1"; shift; : > "$out"
-  local p; for p in "$@"; do printf '%s\n' "$p" >> "$out"; done
+  mkdir -p \
+    "$STORE/claude/projects" "$STORE/claude/indexes" \
+    "$STORE/codex/sessions" "$STORE/codex/archived_sessions" "$STORE/codex/indexes" \
+    "$ENVIRONMENT_DIR/snapshots" "$STATE_DIR/legacy-archives" "$LOG_DIR"
+  chmod 700 "$BACKUP_ROOT" "$STORE" "$ENVIRONMENT_DIR" "$STATE_DIR" "$LOG_DIR" 2>/dev/null || true
 }
 
-sync_one() {
-  local src="$1" target="$2" snap="$3" excl="$4"
-  log "→ 镜像同步: $src/  ⟶  $target/"
-  local rc=0
-  "$RSYNC_BIN" -aH --delete --delete-excluded --exclude-from="$excl" \
-        "$src/" "$target/" >> "$LOG_FILE" 2>&1 || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    log "   rsync 首次失败(rc=$rc),1 秒后重试(可能是运行时文件瞬时消失)..."
-    sleep 1
-    "$RSYNC_BIN" -aH --delete --delete-excluded --exclude-from="$excl" \
-          "$src/" "$target/" >> "$LOG_FILE" 2>&1 \
-      || fail "rsync 重试仍失败: $src (详见 $LOG_FILE)"
+cleanup() {
+  if [ -n "$ACTIVE_TEMP" ] && [ -d "$ACTIVE_TEMP" ]; then
+    rm -rf -- "$ACTIVE_TEMP"
   fi
-  if snapshot_enabled; then
-    if [ -d "$snap" ] && [ -n "$(ls -A "$snap" 2>/dev/null || true)" ]; then
-      log "   今日快照已存在,跳过: $snap"
+  if [ "$LOCK_HELD" = "1" ] && [ -d "$LOCK_DIR" ]; then
+    rm -f -- "$LOCK_DIR/pid"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    LOCK_HELD=1
+    return
+  fi
+
+  local old_pid=""
+  [ -f "$LOCK_DIR/pid" ] && old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    fail "已有备份进程在运行(pid=$old_pid)"
+  fi
+
+  log "清理上次异常退出留下的锁: $LOCK_DIR"
+  rm -rf -- "$LOCK_DIR"
+  mkdir "$LOCK_DIR" || fail "无法创建运行锁: $LOCK_DIR"
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  LOCK_HELD=1
+}
+
+file_size() {
+  if stat -f '%z' "$1" >/dev/null 2>&1; then
+    stat -f '%z' "$1"
+  else
+    stat -c '%s' "$1"
+  fi
+}
+
+file_mtime() {
+  if stat -f '%m' "$1" >/dev/null 2>&1; then
+    stat -f '%m' "$1"
+  else
+    stat -c '%Y' "$1"
+  fi
+}
+
+count_jsonl() {
+  local dir="$1"
+  if [ -d "$dir" ]; then
+    find "$dir" -type f -name '*.jsonl' | wc -l | tr -d ' '
+  else
+    printf '0\n'
+  fi
+}
+
+codex_session_count() {
+  local live archived
+  live="$(count_jsonl "$STORE/codex/sessions")"
+  archived="$(count_jsonl "$STORE/codex/archived_sessions")"
+  printf '%s\n' "$((live + archived))"
+}
+
+human_size() {
+  du -sh "$1" 2>/dev/null | awk '{print $1}' || printf '0B\n'
+}
+
+# session JSONL 是 append-only 日志。--append 的关键行为:
+# - 新文件完整复制；目标较短时只追加尾部；目标更长时不截短。
+# - 不使用 --delete，因此源端静默删除不会传播。
+sync_session_tree() {
+  local src="$1" dst="$2" label="$3"
+  if [ ! -d "$src" ]; then
+    log "跳过 ${label}（源不存在）: $src"
+    return 0
+  fi
+  mkdir -p "$dst"
+  log "同步 $label: $src/ -> $dst/"
+  local rc=0
+  "$RSYNC_BIN" -a --append --prune-empty-dirs \
+    --include='*/' --include='*.jsonl' --exclude='*' \
+    "$src/" "$dst/" >> "$LOG_FILE" 2>&1 || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log "$label 首次同步失败(rc=$rc)，立即重试一次"
+    "$RSYNC_BIN" -a --append --prune-empty-dirs \
+      --include='*/' --include='*.jsonl' --exclude='*' \
+      "$src/" "$dst/" >> "$LOG_FILE" 2>&1 \
+      || fail "${label} 同步失败（详见 $LOG_FILE）"
+  fi
+}
+
+# 索引只是检索辅助，不是历史真相；保留当前副本即可。
+sync_index_file() {
+  local src="$1" dst="$2"
+  [ -f "$src" ] || return 0
+  mkdir -p "$(dirname "$dst")"
+  "$RSYNC_BIN" -a "$src" "$dst" >> "$LOG_FILE" 2>&1 \
+    || fail "索引同步失败: $src"
+}
+
+sync_live() {
+  sync_session_tree "$CLAUDE_SRC/projects" "$STORE/claude/projects" "Claude Code sessions"
+  sync_session_tree "$CODEX_SRC/sessions" "$STORE/codex/sessions" "Codex sessions"
+  sync_session_tree "$CODEX_SRC/archived_sessions" "$STORE/codex/archived_sessions" "Codex archived sessions"
+
+  sync_index_file "$CLAUDE_SRC/history.jsonl" "$STORE/claude/indexes/history.jsonl"
+  sync_index_file "$CODEX_SRC/history.jsonl" "$STORE/codex/indexes/history.jsonl"
+  sync_index_file "$CODEX_SRC/session_index.jsonl" "$STORE/codex/indexes/session_index.jsonl"
+}
+
+sync_environment_item() {
+  local src="$1" relative_dst="$2" snapshot_home="$3" dst dst_parent previous
+  [ -e "$src" ] || [ -L "$src" ] || return 0
+  dst="$snapshot_home/$relative_dst"
+  mkdir -p "$(dirname "$dst")"
+  if [ -d "$src" ] && [ ! -L "$src" ]; then
+    dst_parent="$(dirname "$dst")"
+    previous="$ENV_PREVIOUS_HOME/$(dirname "$relative_dst")"
+    if [ -n "$ENV_PREVIOUS_HOME" ] && [ -d "$previous" ]; then
+      "$RSYNC_BIN" -a "${ENV_RSYNC_FILTER_ARGS[@]}" --link-dest="$previous" \
+        "$src" "$dst_parent/" >> "$LOG_FILE" 2>&1 \
+        || fail "环境目录同步失败: $src"
     else
-      mkdir -p "$snap"
-      if ! "$RSYNC_BIN" -aH --link-dest="$target" "$target/" "$snap/" >> "$LOG_FILE" 2>&1; then
-        fail "快照失败: $snap (详见 $LOG_FILE)"
-      fi
-      log "   硬链接快照已生成: $snap"
+      "$RSYNC_BIN" -a "${ENV_RSYNC_FILTER_ARGS[@]}" "$src" "$dst_parent/" >> "$LOG_FILE" 2>&1 \
+        || fail "环境目录同步失败: $src"
     fi
   else
-    log "   [info] $(is_gnu_rsync && echo GNU || echo openrsync) rsync,跳过日快照(by-week 归档兜历史)"
+    previous="$ENV_PREVIOUS_HOME/$(dirname "$relative_dst")"
+    if [ -n "$ENV_PREVIOUS_HOME" ] && [ -d "$previous" ]; then
+      "$RSYNC_BIN" -a "${ENV_RSYNC_FILTER_ARGS[@]}" --link-dest="$previous" \
+        "$src" "$(dirname "$dst")/" >> "$LOG_FILE" 2>&1 \
+        || fail "环境文件同步失败: $src"
+    else
+      "$RSYNC_BIN" -a "${ENV_RSYNC_FILTER_ARGS[@]}" "$src" "$(dirname "$dst")/" >> "$LOG_FILE" 2>&1 \
+        || fail "环境文件同步失败: $src"
+    fi
   fi
 }
 
-# ----------------------------- 按周归档核心 -----------------------------------
-# 扫描 mirror,按文件 mtime 的 ISO 周分组,生成/更新 by-week 归档(幂等)
-# 参数: filter_week — 空=所有周(backfill); 非空=只处理该周(run 当周)
-build_by_week_archives() {
-  local filter_week="${1:-}"
-  mkdir -p "$BY_WEEK_DIR"
+preserve_environment_root_mode() {
+  local src="$1" dst="$2" mode
+  [ -d "$src" ] && [ ! -L "$src" ] || return 0
+  mkdir -p "$dst"
+  if mode="$(stat -f '%Lp' "$src" 2>/dev/null)"; then
+    :
+  else
+    mode="$(stat -c '%a' "$src")"
+  fi
+  chmod "$mode" "$dst" || fail "无法保留环境根目录权限: $src"
+}
 
-  # 扫描:输出 "ISO周<TAB>mtime<TAB>相对路径"(含 symlink,让 skills 链接进入归档)
-  local scan; scan="$(mktemp)"
-  ( cd "$MIRROR" && find . \( -type f -o -type l \) -not -path '*/.git/*' -print0 ) | \
-    while IFS= read -r -d '' f; do
-      local mt; mt=$(stat -f '%m' "$MIRROR/${f#./}" 2>/dev/null || echo 0)
-      [ "$mt" = "0" ] && continue
-      local yw; yw=$(date -r "$mt" +%G-W%V 2>/dev/null) || continue
-      printf '%s\t%s\t%s\n' "$yw" "$mt" "$f"
-    done > "$scan"
+sync_environment_automations() {
+  local src="$CODEX_SRC/automations" dst="$1/home/.codex/automations" previous
+  [ -d "$src" ] || return 0
+  mkdir -p "$dst"
+  previous="$ENV_PREVIOUS_HOME/.codex/automations"
+  if [ -n "$ENV_PREVIOUS_HOME" ] && [ -d "$previous" ]; then
+    "$RSYNC_BIN" -a "${ENV_RSYNC_FILTER_ARGS[@]}" --link-dest="$previous" --prune-empty-dirs \
+      --include='*/' --include='automation.toml' --exclude='*' \
+      "$src/" "$dst/" >> "$LOG_FILE" 2>&1 \
+      || fail "Codex automation 定义同步失败: $src"
+  else
+    "$RSYNC_BIN" -a "${ENV_RSYNC_FILTER_ARGS[@]}" --prune-empty-dirs \
+      --include='*/' --include='automation.toml' --exclude='*' \
+      "$src/" "$dst/" >> "$LOG_FILE" 2>&1 \
+      || fail "Codex automation 定义同步失败: $src"
+  fi
+}
 
-  local weeks
-  if [ -n "$filter_week" ]; then weeks="$filter_week"
-  else weeks=$(awk -F'\t' '{print $1}' "$scan" | sort -u); fi
+populate_environment_snapshot() {
+  local candidate="$1" name path
 
-  local built=0 skipped=0 merged=0
-  local w
-  for w in $weeks; do
-    local arc="$BY_WEEK_DIR/$w.tar.gz" meta="$BY_WEEK_DIR/$w.meta" wl
-    wl="$(mktemp)"
-    awk -F'\t' -v w="$w" '$1==w {print $3}' "$scan" > "$wl"
-    local cnt fp
-    cnt=$(awk 'END{print NR}' "$wl")
-    if [ "${cnt:-0}" = "0" ]; then rm -f "$wl"; continue; fi
-    # 指纹 = 该周文件 (mtime,路径) 集合排序后的 md5,用于幂等判断
-    fp=$(awk -F'\t' -v w="$w" '$1==w {print $2"\t"$3}' "$scan" | sort | md5 -q)
-    # 幂等:指纹一致则跳过(当前 mirror 该周文件集未变)
-    if [ -f "$meta" ] && [ "$(cat "$meta" 2>/dev/null)" = "$fp" ]; then
-      skipped=$((skipped+1)); rm -f "$wl"; continue
-    fi
-    if [ ! -f "$arc" ]; then
-      # 首次创建:直接用当前 mirror 该周文件
-      if tar czf "$arc" -C "$MIRROR" -T "$wl" 2>>"$LOG_FILE"; then
-        chmod 600 "$arc"; printf '%s\n' "$fp" > "$meta"; chmod 600 "$meta"
-        built=$((built+1))
-        log "  周 $w → 新建 ($cnt 文件, $(du -h "$arc" | awk '{print $1}'))"
-      else
-        log "  周 $w 首次打包失败(跳过)"
-      fi
-    else
-      # append-only 合并重建:解压旧归档 + 叠加当前 mirror(只增不删,保留被清理的历史)
-      local tmpd; tmpd="$(mktemp -d)"
-      if ! tar xzf "$arc" -C "$tmpd" 2>>"$LOG_FILE"; then
-        log "  周 $w 旧归档解压失败,保留原归档(跳过)"; rm -rf "$tmpd" "$wl"; continue
-      fi
-      local f
-      while IFS= read -r f; do
-        mkdir -p "$tmpd/$(dirname "${f#./}")"
-        # cp -a(=-pPR):保留 symlink 本身不跟随。skills 多为指向目录的 symlink,
-        # cp -p 会跟随到目录而无 -R 失败;cp -a 把链接原样复制进 tmpd → 归档保留链接关系。
-        # 单文件失败(竞态等)不中断整周重建;但记入日志可追溯,不静默吞错。
-        cp -a "$MIRROR/${f#./}" "$tmpd/${f#./}" 2>>"$LOG_FILE" || \
-          log "    ⚠ 合并:复制失败(可能竞态): ${f#./}"
-      done < "$wl"
-      local newarc="$arc.merge.$$"
-      if tar czf "$newarc" -C "$tmpd" . 2>>"$LOG_FILE"; then
-        local kept; kept=$(find "$tmpd" \( -type f -o -type l \) | wc -l | tr -d ' ')
-        mv "$newarc" "$arc"; chmod 600 "$arc"; printf '%s\n' "$fp" > "$meta"; chmod 600 "$meta"
-        merged=$((merged+1))
-        log "  周 $w → append-only 合并 (当前 $cnt, 合并后 $kept, $(du -h "$arc" | awk '{print $1}'))"
-      else
-        log "  周 $w 合并重打包失败(保留原归档)"; rm -f "$newarc"
-      fi
-      rm -rf "$tmpd"
-    fi
-    rm -f "$wl"
+  preserve_environment_root_mode "$CLAUDE_SRC" "$candidate/home/.claude"
+  preserve_environment_root_mode "$CODEX_SRC" "$candidate/home/.codex"
+  preserve_environment_root_mode "$AGENTS_SRC" "$candidate/home/.agents"
+  preserve_environment_root_mode "$CLAUDE_SRC/plugins" "$candidate/home/.claude/plugins"
+  preserve_environment_root_mode "$CODEX_SRC/automations" "$candidate/home/.codex/automations"
+
+  sync_environment_item "$CLAUDE_ROOT_JSON" ".claude.json" "$candidate/home"
+  for name in \
+    .mcp.json .superclaude-metadata.json CLAUDE.md settings.json settings.local.json settings-c.json \
+    settings-lanes.json settings.json.glm settings.json.minimax repo-map.config.json \
+    statusline-command.sh ccline-with-model.sh claude-with-notify.sh; do
+    sync_environment_item "$CLAUDE_SRC/$name" ".claude/$name" "$candidate/home"
   done
-  rm -f "$scan"
-  log "by-week 归档: 新建 $built / 合并 $merged / 跳过(未变) $skipped → $BY_WEEK_DIR"
+  for path in "$CLAUDE_SRC"/MODE_*.md "$CLAUDE_SRC"/MCP_*.md; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    sync_environment_item "$path" ".claude/$(basename "$path")" "$candidate/home"
+  done
+  for name in \
+    agents commands hooks output-styles rules-zh scripts skills \
+    .omx .spec-workflow ccline memory; do
+    sync_environment_item "$CLAUDE_SRC/$name" ".claude/$name" "$candidate/home"
+  done
+  for name in blocklist.json config.json installed_plugins.json known_marketplaces.json; do
+    sync_environment_item "$CLAUDE_SRC/plugins/$name" ".claude/plugins/$name" "$candidate/home"
+  done
+  sync_environment_item "$CLAUDE_SRC/plugins/data" ".claude/plugins/data" "$candidate/home"
+
+  for name in \
+    config.toml AGENTS.md auth.json hooks.json ois_asset_upload.yaml version.json \
+    gsd-file-manifest.json; do
+    sync_environment_item "$CODEX_SRC/$name" ".codex/$name" "$candidate/home"
+  done
+  for name in \
+    agents commands hooks prompts rules skills skills.disabled \
+    .omx get-shit-done memories; do
+    sync_environment_item "$CODEX_SRC/$name" ".codex/$name" "$candidate/home"
+  done
+  sync_environment_automations "$candidate"
+
+  sync_environment_item "$AGENTS_SRC/.skill-lock.json" ".agents/.skill-lock.json" "$candidate/home"
+  sync_environment_item "$AGENTS_SRC/skills" ".agents/skills" "$candidate/home"
+  sync_environment_item "$AGENTS_SRC/plugins" ".agents/plugins" "$candidate/home"
 }
 
-prune() {
-  # 注意:by-week 归档是各周数据唯一副本,永久保留,不滚动删除
-  log "→ 清理超过 ${RETAIN_SNAPSHOT_DAYS} 天的(硬链接)快照"
-  find "$SNAPSHOTS" -mindepth 2 -maxdepth 2 -type d \
-       -mtime +"$RETAIN_SNAPSHOT_DAYS" -print -exec rm -rf {} + 2>/dev/null >> "$LOG_FILE" || true
+write_environment_checksums() {
+  local home_dir="$1" output="$2"
+  (
+    cd "$home_dir"
+    find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort
+  ) > "$output"
 }
 
-# ----------------------------- 命令实现 ---------------------------------------
+write_environment_symlinks() {
+  local home_dir="$1" output="$2"
+  (
+    cd "$home_dir"
+    while IFS= read -r -d '' link; do
+      printf '%s\t%s\n' "$link" "$(readlink "$link")"
+    done < <(find . -type l -print0)
+  ) | LC_ALL=C sort > "$output"
+}
+
+tool_version() {
+  local tool="$1" first_line
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    printf 'unavailable\n'
+    return
+  fi
+  first_line="$("$tool" --version 2>&1 | head -n 1 || true)"
+  [ -n "$first_line" ] || first_line="unknown"
+  printf '%s\n' "$first_line" | tr '\t\r\n' '   '
+}
+
+write_environment_metadata() {
+  local snapshot_dir="$1" snapshot_id="$2"
+  write_environment_checksums "$snapshot_dir/home" "$snapshot_dir/checksums.sha256"
+  write_environment_symlinks "$snapshot_dir/home" "$snapshot_dir/symlinks.tsv"
+  {
+    printf 'format=1\n'
+    printf 'snapshot=%s\n' "$snapshot_id"
+    printf 'created_at=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    printf 'external_symlinks=preserved_not_followed\n'
+    printf 'claude_version=%s\n' "$(tool_version claude)"
+    printf 'codex_version=%s\n' "$(tool_version codex)"
+  } > "$snapshot_dir/manifest.txt"
+}
+
+create_environment_snapshot() {
+  local snapshot_id snapshot_dir latest_tmp changes
+  snapshot_id="$(date '+%Y%m%dT%H%M%S')-$$"
+  snapshot_dir="$ENVIRONMENT_DIR/snapshots/$snapshot_id"
+  ACTIVE_TEMP="$ENVIRONMENT_DIR/snapshots/.pending-$snapshot_id"
+  ENV_PREVIOUS_HOME=""
+  if [ -d "$ENVIRONMENT_DIR/latest/home" ]; then
+    ENV_PREVIOUS_HOME="$ENVIRONMENT_DIR/latest/home"
+  fi
+  mkdir -p "$ACTIVE_TEMP/home"
+
+  populate_environment_snapshot "$ACTIVE_TEMP"
+
+  if [ -n "$ENV_PREVIOUS_HOME" ]; then
+    changes="$("$RSYNC_BIN" -ani --omit-dir-times --delete \
+      "$ACTIVE_TEMP/home/" "$ENV_PREVIOUS_HOME/" 2>> "$LOG_FILE")" \
+      || fail "环境快照差异检查失败"
+    if [ -z "$changes" ]; then
+      rm -rf -- "$ACTIVE_TEMP"
+      ACTIVE_TEMP=""
+      log "环境未变化，沿用现有快照"
+      return 0
+    fi
+    log "检测到环境变化: $(printf '%s\n' "$changes" | head -n 5 | tr '\n' ';')"
+  fi
+
+  write_environment_metadata "$ACTIVE_TEMP" "$snapshot_id"
+  mv "$ACTIVE_TEMP" "$snapshot_dir"
+  ACTIVE_TEMP=""
+  latest_tmp="$ENVIRONMENT_DIR/.latest.$$"
+  ln -s "snapshots/$snapshot_id" "$latest_tmp"
+  mv -fh "$latest_tmp" "$ENVIRONMENT_DIR/latest"
+  chmod 700 "$snapshot_dir" 2>/dev/null || true
+  log "环境快照已创建: $snapshot_id ($(human_size "$snapshot_dir"))"
+}
+
+cmd_backup_environment() {
+  ensure_dirs
+  acquire_lock
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
+
+  log "环境附加层备份开始"
+  create_environment_snapshot
+  log "环境附加层备份完成"
+}
+
+verify_environment_snapshot() {
+  local snapshot_dir="${1:-$ENVIRONMENT_DIR/latest}" current_checksums current_symlinks rc=0
+  [ -d "$snapshot_dir/home" ] || {
+    echo "环境快照验证失败: latest 不存在" >&2
+    return 1
+  }
+  [ -f "$snapshot_dir/checksums.sha256" ] || {
+    echo "环境快照验证失败: 缺少 checksums.sha256" >&2
+    return 1
+  }
+  [ -f "$snapshot_dir/symlinks.tsv" ] || {
+    echo "环境快照验证失败: 缺少 symlinks.tsv" >&2
+    return 1
+  }
+  [ -f "$snapshot_dir/manifest.txt" ] || {
+    echo "环境快照验证失败: 缺少 manifest.txt" >&2
+    return 1
+  }
+
+  current_checksums="$(mktemp "$STATE_DIR/environment-checksums.XXXXXX")"
+  current_symlinks="$(mktemp "$STATE_DIR/environment-symlinks.XXXXXX")"
+  write_environment_checksums "$snapshot_dir/home" "$current_checksums"
+  write_environment_symlinks "$snapshot_dir/home" "$current_symlinks"
+  cmp -s "$snapshot_dir/checksums.sha256" "$current_checksums" || rc=1
+  cmp -s "$snapshot_dir/symlinks.tsv" "$current_symlinks" || rc=1
+  rm -f -- "$current_checksums" "$current_symlinks"
+
+  if [ "$rc" -ne 0 ]; then
+    echo "环境快照验证失败: 文件内容、文件集合或软链目标与清单不一致" >&2
+    return 1
+  fi
+  echo "环境快照验证通过: $(readlink "$ENVIRONMENT_DIR/latest" 2>/dev/null || printf 'latest')"
+}
+
+cmd_verify_environment() {
+  ensure_dirs
+  verify_environment_snapshot
+}
+
+cmd_restore_environment() {
+  local mode="${1:-preview}" snapshot_dir="$ENVIRONMENT_DIR/latest"
+  local restore_id pre_restore_dir item
+  case "$mode" in
+    preview) ;;
+    --apply) ;;
+    *)
+      echo "用法: $0 restore-environment [--apply]" >&2
+      return 1
+      ;;
+  esac
+
+  ensure_dirs
+  acquire_lock
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
+  verify_environment_snapshot "$snapshot_dir" >/dev/null \
+    || fail "拒绝恢复：latest 环境快照未通过完整性校验"
+  mkdir -p "$RESTORE_HOME"
+
+  if [ "$mode" = "preview" ]; then
+    echo "================ 环境恢复预览 ================"
+    while IFS= read -r -d '' item; do
+      "$RSYNC_BIN" -ani --omit-dir-times "$item" "$RESTORE_HOME/" \
+        || fail "环境恢复预览失败: $item"
+    done < <(find "$snapshot_dir/home" -mindepth 1 -maxdepth 1 -print0)
+    echo "仅预览，未写入。确认后执行: $0 restore-environment --apply"
+    return 0
+  fi
+
+  restore_id="$(date '+%Y%m%dT%H%M%S')-$$"
+  pre_restore_dir="$ENVIRONMENT_DIR/pre-restore/$restore_id"
+  mkdir -p "$pre_restore_dir"
+  while IFS= read -r -d '' item; do
+    "$RSYNC_BIN" -a --omit-dir-times --backup --backup-dir="$pre_restore_dir" \
+      "$item" "$RESTORE_HOME/" >> "$LOG_FILE" 2>&1 \
+      || fail "环境恢复失败: $item（详见 $LOG_FILE）"
+  done < <(find "$snapshot_dir/home" -mindepth 1 -maxdepth 1 -print0)
+  echo "环境恢复完成: $RESTORE_HOME"
+  echo "被覆盖的原文件已保存到: $pre_restore_dir"
+  echo "CLI 二进制与插件缓存未包含在快照中；必要时重新安装或登录。"
+}
+
+write_last_success() {
+  local tmp="$STATE_DIR/last-success.tmp.$$"
+  date '+%Y-%m-%dT%H:%M:%S%z' > "$tmp"
+  mv "$tmp" "$STATE_DIR/last-success"
+}
+
+print_result() {
+  log "结果: Claude=$(count_jsonl "$STORE/claude/projects") 个 JSONL, Codex=$(codex_session_count) 个 JSONL, session=$(human_size "$STORE"), 环境层=$(human_size "$ENVIRONMENT_DIR")"
+}
+
 cmd_run() {
   ensure_dirs
-  log "================ 备份开始 (week=$ISO_WEEK) ================"
-  log "rsync: $RSYNC_BIN | 日快照: $(snapshot_enabled && echo 启用 || echo 跳过)"
-  local excl; excl="$(mktemp)"; trap 'rm -f "$excl"' EXIT
+  acquire_lock
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
 
-  write_excludes "$excl" "${CLAUDE_EXCLUDES[@]}"
-  sync_one "$CLAUDE_SRC" "$MIRROR/claude-code" "$SNAPSHOTS/claude-code/$DATE" "$excl"
-  write_excludes "$excl" "${CODEX_EXCLUDES[@]}"
-  sync_one "$CODEX_SRC" "$MIRROR/codex-cli" "$SNAPSHOTS/codex-cli/$DATE" "$excl"
-  if [ -d "$AGENTS_SRC" ]; then
-    write_excludes "$excl" "${AGENTS_EXCLUDES[@]}"
-    sync_one "$AGENTS_SRC" "$MIRROR/agents" "$SNAPSHOTS/agents/$DATE" "$excl"
+  log "session + 环境附加层增量备份开始"
+  sync_live
+  create_environment_snapshot
+  write_last_success
+  print_result
+  log "备份完成"
+}
+
+# backfill 合并规则：同一路径保留字节数更大的 JSONL。
+# 对 append-only 日志，较大文件代表观察到的更完整前缀；不做 checksum 全量读取。
+IMPORT_ADDED=0
+IMPORT_GROWN=0
+IMPORT_SKIPPED=0
+
+copy_if_larger() {
+  local src="$1" dst="$2" src_size dst_size tmp
+  src_size="$(file_size "$src")"
+  if [ -f "$dst" ]; then
+    dst_size="$(file_size "$dst")"
+    if [ "$src_size" -le "$dst_size" ]; then
+      IMPORT_SKIPPED=$((IMPORT_SKIPPED + 1))
+      return 0
+    fi
   else
-    log "→ 跳过 agents(源不存在): $AGENTS_SRC"
-  fi
-  rm -f "$excl"; trap - EXIT
-
-  if [ -f "$CLAUDE_ROOT_JSON" ]; then
-    cp -p "$CLAUDE_ROOT_JSON" "$MIRROR/claude-code/_root_dot_claude.json"
-    chmod 600 "$MIRROR/claude-code/_root_dot_claude.json"   # 含 MCP 配置等,收紧权限
+    dst_size=-1
   fi
 
-  build_by_week_archives ""            # 全量重扫:当周 + 跨周迁移的源周都自愈(幂等只重建变化周)
-  prune
-  log "---- 结果 ----"
-  log "镜像: $(du -sh "$MIRROR" | awk '{print $1}') | by-week 归档: $(du -sh "$BY_WEEK_DIR" | awk '{print $1}')"
-  log "================ 备份完成 ================"
+  mkdir -p "$(dirname "$dst")"
+  tmp="$dst.import.$$"
+  cp -p "$src" "$tmp" || return 1
+  mv "$tmp" "$dst" || return 1
+  chmod 600 "$dst" 2>/dev/null || true
+  if [ "$dst_size" -lt 0 ]; then
+    IMPORT_ADDED=$((IMPORT_ADDED + 1))
+  else
+    IMPORT_GROWN=$((IMPORT_GROWN + 1))
+  fi
+}
+
+import_jsonl_tree() {
+  local src="$1" dst="$2" file rel
+  [ -d "$src" ] || return 0
+  while IFS= read -r -d '' file; do
+    rel="${file#"$src/"}"
+    copy_if_larger "$file" "$dst/$rel" || return 1
+  done < <(find "$src" -type f -name '*.jsonl' -print0)
+}
+
+import_named_dirs() {
+  local search_root="$1" dirname_to_find="$2" dst="$3" found
+  [ -d "$search_root" ] || return 0
+  while IFS= read -r -d '' found; do
+    import_jsonl_tree "$found" "$dst" || return 1
+  done < <(find "$search_root" -type d -name "$dirname_to_find" -print0)
+}
+
+backfill_loose_sources() {
+  log "回填本机及旧 mirror 中仍可见的历史 session"
+
+  import_jsonl_tree "$CLAUDE_SRC/projects.old" "$STORE/claude/projects"
+  import_named_dirs "$CLAUDE_SRC/backup" "projects" "$STORE/claude/projects"
+  import_named_dirs "$CLAUDE_SRC/backup.old" "projects" "$STORE/claude/projects"
+  import_jsonl_tree "$LEGACY_MIRROR/claude-code/projects" "$STORE/claude/projects"
+  import_jsonl_tree "$LEGACY_MIRROR/claude-code/projects.old" "$STORE/claude/projects"
+  import_named_dirs "$LEGACY_MIRROR/claude-code/backup" "projects" "$STORE/claude/projects"
+  import_named_dirs "$LEGACY_MIRROR/claude-code/backup.old" "projects" "$STORE/claude/projects"
+
+  import_jsonl_tree "$CODEX_SRC/sessions.old" "$STORE/codex/sessions"
+  import_jsonl_tree "$CODEX_SRC/archived_sessions.old" "$STORE/codex/archived_sessions"
+  import_named_dirs "$CODEX_SRC/backup" "sessions" "$STORE/codex/sessions"
+  import_named_dirs "$CODEX_SRC/backup.old" "sessions" "$STORE/codex/sessions"
+  import_jsonl_tree "$LEGACY_MIRROR/codex-cli/sessions" "$STORE/codex/sessions"
+  import_jsonl_tree "$LEGACY_MIRROR/codex-cli/sessions.old" "$STORE/codex/sessions"
+  import_jsonl_tree "$LEGACY_MIRROR/codex-cli/archived_sessions" "$STORE/codex/archived_sessions"
+  import_jsonl_tree "$LEGACY_MIRROR/codex-cli/archived_sessions.old" "$STORE/codex/archived_sessions"
+  import_named_dirs "$LEGACY_MIRROR/codex-cli/backup" "sessions" "$STORE/codex/sessions"
+  import_named_dirs "$LEGACY_MIRROR/codex-cli/backup.old" "sessions" "$STORE/codex/sessions"
+}
+
+import_extracted_archive() {
+  local root="$1"
+
+  import_jsonl_tree "$root/claude-code/projects" "$STORE/claude/projects"
+  import_jsonl_tree "$root/claude-code/projects.old" "$STORE/claude/projects"
+  import_named_dirs "$root/claude-code/backup" "projects" "$STORE/claude/projects"
+  import_named_dirs "$root/claude-code/backup.old" "projects" "$STORE/claude/projects"
+
+  import_jsonl_tree "$root/codex-cli/sessions" "$STORE/codex/sessions"
+  import_jsonl_tree "$root/codex-cli/sessions.old" "$STORE/codex/sessions"
+  import_jsonl_tree "$root/codex-cli/archived_sessions" "$STORE/codex/archived_sessions"
+  import_jsonl_tree "$root/codex-cli/archived_sessions.old" "$STORE/codex/archived_sessions"
+  import_named_dirs "$root/codex-cli/backup" "sessions" "$STORE/codex/sessions"
+  import_named_dirs "$root/codex-cli/backup.old" "sessions" "$STORE/codex/sessions"
+}
+
+backfill_one_archive() {
+  local archive="$1" base marker size marker_size marker_tmp tar_error rc=0
+  base="$(basename "$archive")"
+  marker="$STATE_DIR/legacy-archives/$base.done"
+  size="$(file_size "$archive")"
+  marker_size=""
+  [ -f "$marker" ] && marker_size="$(cat "$marker" 2>/dev/null || true)"
+  if [ "$marker_size" = "$size" ]; then
+    log "旧归档已回填，跳过: $base"
+    return 0
+  fi
+
+  ACTIVE_TEMP="$(mktemp -d "$STATE_DIR/archive-import.XXXXXX")"
+  log "一次性读取旧归档: $base ($(human_size "$archive"))"
+  tar_error="$ACTIVE_TEMP/tar-error.log"
+  "$TAR_BIN" -xzf "$archive" -C "$ACTIVE_TEMP" \
+    --include='*.jsonl' >> "$LOG_FILE" 2> "$tar_error" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # bsdtar 在归档没有任何 JSONL 时返回 1；这不是损坏。其它错误仍 fail-fast。
+    if grep -Ev '(^[^:]+: .*: Not found in archive$|^[^:]+: Error exit delayed from previous errors\.$|^[[:space:]]*$)' \
+      "$tar_error" | grep -q .; then
+      cat "$tar_error" >> "$LOG_FILE"
+      fail "旧归档读取失败: $archive"
+    fi
+  fi
+  cat "$tar_error" >> "$LOG_FILE"
+
+  import_extracted_archive "$ACTIVE_TEMP" || fail "旧归档合并失败: $archive"
+  rm -rf -- "$ACTIVE_TEMP"
+  ACTIVE_TEMP=""
+
+  marker_tmp="$marker.tmp.$$"
+  printf '%s\n' "$size" > "$marker_tmp"
+  mv "$marker_tmp" "$marker"
+  log "旧归档回填完成: $base"
+}
+
+backfill_archives() {
+  local archive found=0
+  [ -d "$LEGACY_BY_WEEK_DIR" ] || {
+    log "没有旧版 by-week 归档，跳过: $LEGACY_BY_WEEK_DIR"
+    return 0
+  }
+  for archive in "$LEGACY_BY_WEEK_DIR"/*.tar.gz; do
+    [ -f "$archive" ] || continue
+    found=1
+    backfill_one_archive "$archive"
+  done
+  [ "$found" = "1" ] || log "没有旧版 by-week 归档，跳过"
 }
 
 cmd_backfill() {
   ensure_dirs
-  log "================ 全量按周回填开始 ================"
-  log "扫描 mirror 全部文件,按 mtime 的 ISO 周切分..."
-  build_by_week_archives ""   # 空=所有历史周
-  local n; n=$(find "$BY_WEEK_DIR" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' ')
-  log "回填完成:共 $n 个周归档,总占用 $(du -sh "$BY_WEEK_DIR" | awk '{print $1}')"
-  log "================ 全量回填完成 ================"
+  acquire_lock
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
+
+  log "session 历史回填开始；此命令仅迁移期需要，日常 run 不再读取 tar.gz"
+  sync_live
+  backfill_loose_sources
+  backfill_archives
+  sync_live
+  create_environment_snapshot
+  write_last_success
+  log "回填统计: 新增=$IMPORT_ADDED, 扩展=$IMPORT_GROWN, 已有较完整副本=$IMPORT_SKIPPED"
+  print_result
+  log "历史回填完成"
 }
 
-cmd_cleanup_legacy() {
-  log "删除旧的全量快照归档(已被 by-week 替代)..."
-  find "$ARCHIVES" -maxdepth 1 -name "ai-sessions-*.tar.gz" -print \
-       -delete 2>/dev/null >> "$LOG_FILE" || true
-  log "完成。剩余: $(find "$ARCHIVES" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' ') 个旧归档"
+VERIFY_CHECKED=0
+VERIFY_FAILED=0
+VERIFY_PENDING=0
+
+verify_tree() {
+  local src="$1" dst="$2" changes line code rel file backup_file
+  local src_size dst_size mtime age now
+  [ -d "$src" ] || return 0
+  VERIFY_CHECKED=$((VERIFY_CHECKED + $(count_jsonl "$src")))
+  changes="$(mktemp "$STATE_DIR/verify.XXXXXX")"
+  "$RSYNC_BIN" -an --append --prune-empty-dirs --itemize-changes \
+    --include='*/' --include='*.jsonl' --exclude='*' \
+    "$src/" "$dst/" > "$changes" 2>> "$LOG_FILE" \
+    || { rm -f "$changes"; fail "verify 的 rsync dry-run 失败: $src"; }
+
+  now="$(date +%s)"
+  while IFS= read -r line; do
+    code="${line%% *}"
+    case "$code" in
+      *f*) ;;
+      *) continue ;;
+    esac
+    rel="${line#* }"
+    file="$src/$rel"
+    backup_file="$dst/$rel"
+    [ -f "$file" ] || continue
+    src_size="$(file_size "$file")"
+    if [ -f "$backup_file" ]; then
+      dst_size="$(file_size "$backup_file")"
+    else
+      dst_size=-1
+    fi
+    [ "$dst_size" -ge "$src_size" ] && continue
+
+    mtime="$(file_mtime "$file")"
+    age=$((now - mtime))
+    if [ "$age" -ge 0 ] && [ "$age" -le "$ACTIVE_GRACE_SECONDS" ]; then
+      printf '活跃待补齐: %s (source=%s backup=%s, age=%ss)\n' \
+        "$backup_file" "$src_size" "$dst_size" "$age" >&2
+      VERIFY_PENDING=$((VERIFY_PENDING + 1))
+    else
+      printf '缺失或较短: %s (source=%s backup=%s, age=%ss)\n' \
+        "$backup_file" "$src_size" "$dst_size" "$age" >&2
+      VERIFY_FAILED=$((VERIFY_FAILED + 1))
+    fi
+  done < "$changes"
+  rm -f "$changes"
 }
 
-cmd_dry_run() {
-  echo "============== DRY RUN (不写盘) =============="
-  echo "备份根目录:   $BACKUP_ROOT"
-  echo "rsync:        $RSYNC_BIN ($(is_gnu_rsync && echo GNU || echo openrsync))"
-  echo "归档策略:     by-week 按 mtime 周切分(永久保留),路径 $BY_WEEK_DIR"
-  echo "保留策略:     快照 ${RETAIN_SNAPSHOT_DAYS} 天 / by-week 归档永久保留"
-  echo ""
-  echo "---- 源总体积 ----"
-  du -sh "$CLAUDE_SRC" "$CODEX_SRC" 2>/dev/null
-  echo ""
-  echo "---- 将按 ISO 周切分(基于 mirror 现有文件 mtime)----"
-  if [ -d "$MIRROR" ]; then
-    ( cd "$MIRROR" && find . -type f -not -path '*/.git/*' -print0 ) | \
-      while IFS= read -r -d '' f; do
-        local mt; mt=$(stat -f '%m' "$MIRROR/${f#./}" 2>/dev/null || echo 0)
-        [ "$mt" = "0" ] && continue
-        date -r "$mt" +%G-W%V 2>/dev/null || continue
-      done | sort | uniq -c | awk '{printf "  周 %-10s %s 文件\n",$2,$1}'
-  else
-    echo "  (mirror 尚未生成,先 run)"
+cmd_verify() {
+  ensure_dirs
+  verify_tree "$CLAUDE_SRC/projects" "$STORE/claude/projects"
+  verify_tree "$CODEX_SRC/sessions" "$STORE/codex/sessions"
+  verify_tree "$CODEX_SRC/archived_sessions" "$STORE/codex/archived_sessions"
+  if [ "$VERIFY_FAILED" -ne 0 ]; then
+    echo "验证失败: 检查 $VERIFY_CHECKED 个当前可见 session，$VERIFY_FAILED 个陈旧文件缺失或较短，$VERIFY_PENDING 个活跃文件待补齐" >&2
+    return 1
   fi
-  echo ""
-  echo "[dry-run] 确认后执行: $0 backfill  (首次) / $0 run (日常)"
+  echo "验证通过: 检查 $VERIFY_CHECKED 个当前可见 session；$VERIFY_PENDING 个最近写入文件将在下次 run 继续补齐"
+  verify_environment_snapshot
 }
 
 cmd_status() {
-  echo "================ AI Sessions 备份状态 ================"
-  if [ ! -d "$BACKUP_ROOT" ]; then
-    echo "备份目录尚不存在: $BACKUP_ROOT"
-    echo "首次使用请先执行: $SCRIPT_PATH backfill"
-    return 0
+  echo "================ AI session + 环境备份状态 ================"
+  printf '%-18s %s\n' "备份目录:" "$STORE"
+  printf '%-18s %s\n' "总占用:" "$(human_size "$STORE")"
+  printf '%-18s %s\n' "Claude JSONL:" "$(count_jsonl "$STORE/claude/projects")"
+  printf '%-18s %s\n' "Codex JSONL:" "$(codex_session_count)"
+  printf '%-18s %s\n' "上次成功:" "$([ -f "$STATE_DIR/last-success" ] && cat "$STATE_DIR/last-success" || echo 从未)"
+  local done_count=0 total_count=0 environment_count=0 environment_latest="从未"
+  if [ -d "$ENVIRONMENT_DIR/snapshots" ]; then
+    environment_count="$(find "$ENVIRONMENT_DIR/snapshots" -mindepth 1 -maxdepth 1 -type d ! -name '.pending-*' | wc -l | tr -d ' ')"
   fi
-  printf '%-20s %s\n' "备份根目录:" "$BACKUP_ROOT"
-  printf '%-20s %s\n' "rsync:" "$RSYNC_BIN ($(is_gnu_rsync && echo GNU || echo openrsync))"
-  printf '%-20s %s\n' "日快照:" "$(snapshot_enabled && echo 启用 || echo 跳过)"
-  echo ""
-  printf '%-20s %s\n' "镜像总占用:" "$(du -sh "$MIRROR" 2>/dev/null | awk '{print $1}')"
-  printf '%-20s claude=%s codex=%s agents=%s\n' "  明细:" \
-    "$(du -sh "$MIRROR/claude-code" 2>/dev/null | awk '{print $1}')" \
-    "$(du -sh "$MIRROR/codex-cli" 2>/dev/null | awk '{print $1}')" \
-    "$(du -sh "$MIRROR/agents" 2>/dev/null | awk '{print $1}')"
-  echo ""
-  local n; n=$(find "$BY_WEEK_DIR" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' ')
-  printf '%-20s %s 个周归档, %s\n' "by-week 归档:" "$n" \
-    "$(du -sh "$BY_WEEK_DIR" 2>/dev/null | awk '{print $1}')"
-  echo "  时间跨度:"
-  find "$BY_WEEK_DIR" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | sed 's#.*/##;s/\.tar\.gz//' | sort \
-    | head -1 | awk '{printf "    最早: %s\n",$1}'
-  find "$BY_WEEK_DIR" -maxdepth 1 -name '*.tar.gz' 2>/dev/null | sed 's#.*/##;s/\.tar\.gz//' | sort \
-    | tail -1 | awk '{printf "    最新: %s\n",$1}'
-  echo ""
-  local leg; leg=$(find "$ARCHIVES" -maxdepth 1 -name 'ai-sessions-*.tar.gz' 2>/dev/null | wc -l | tr -d ' ')
-  [ "$leg" -gt 0 ] && printf '%-20s %s 个(可 cleanup-legacy 清理)\n' "旧全量快照:" "$leg"
-  printf '%-20s %s\n' "备份根总占用:" "$(du -sh "$BACKUP_ROOT" 2>/dev/null | awk '{print $1}')"
+  [ -L "$ENVIRONMENT_DIR/latest" ] && environment_latest="$(readlink "$ENVIRONMENT_DIR/latest")"
+  printf '%-18s %s\n' "环境目录:" "$ENVIRONMENT_DIR"
+  printf '%-18s %s\n' "环境占用:" "$(human_size "$ENVIRONMENT_DIR")"
+  printf '%-18s %s\n' "环境 latest:" "$environment_latest"
+  printf '%-18s %s\n' "环境版本:" "$environment_count"
+  [ -d "$STATE_DIR/legacy-archives" ] && done_count="$(find "$STATE_DIR/legacy-archives" -type f -name '*.done' | wc -l | tr -d ' ')"
+  [ -d "$LEGACY_BY_WEEK_DIR" ] && total_count="$(find "$LEGACY_BY_WEEK_DIR" -maxdepth 1 -type f -name '*.tar.gz' | wc -l | tr -d ' ')"
+  printf '%-18s %s/%s\n' "旧归档回填:" "$done_count" "$total_count"
+  if [ -d "$BACKUP_ROOT/mirror" ] || [ -d "$BACKUP_ROOT/archives/by-week" ]; then
+    printf '%-18s %s\n' "旧 mirror:" "$(human_size "$BACKUP_ROOT/mirror")"
+    printf '%-18s %s\n' "旧归档:" "$(human_size "$BACKUP_ROOT/archives")"
+    printf '%-18s %s\n' "备份根总占用:" "$(human_size "$BACKUP_ROOT")（确认新备份后再单独清理）"
+  fi
 }
 
-cmd_install_cron() {
-  local line="17 3 * * * $SCRIPT_PATH run >> $LOG_DIR/cron.log 2>&1"
-  local cur; cur="$(crontab -l 2>/dev/null || true)"
-  local filt; filt="$(printf '%s\n' "$cur" | grep -v "backup-ai-sessions" | sed '/^[[:space:]]*$/d' || true)"
-  printf '%s\n%s\n' "$filt" "$line" | crontab -
-  echo "已安装 cron(不推荐,建议用 launchd): $line"
+cmd_dry_run() {
+  echo "================ session + 环境附加层备份预览 ================"
+  printf '%-18s %s\n' "目标:" "$STORE"
+  printf '%-18s %s (%s JSONL)\n' "Claude:" "$CLAUDE_SRC/projects" "$(count_jsonl "$CLAUDE_SRC/projects")"
+  printf '%-18s %s (%s JSONL)\n' "Codex sessions:" "$CODEX_SRC/sessions" "$(count_jsonl "$CODEX_SRC/sessions")"
+  printf '%-18s %s (%s JSONL)\n' "Codex archived:" "$CODEX_SRC/archived_sessions" "$(count_jsonl "$CODEX_SRC/archived_sessions")"
+  printf '%-18s %s\n' "配置/skills:" "$ENVIRONMENT_DIR/latest"
+  echo "session 策略: rsync --append，不使用 --delete；源端删除/缩短不传播"
+  echo "环境策略: 配置/skills 白名单的版本化硬链接快照；外部软链不解引用"
+  echo "明确排除: session、插件缓存、CLI 二进制、浏览器数据、临时目录和 automation 虚拟环境"
 }
-cmd_uninstall_cron() {
-  local cur; cur="$(crontab -l 2>/dev/null || true)"
-  printf '%s\n' "$cur" | grep -v "backup-ai-sessions" | crontab -
-  echo "已移除 backup-ai-sessions 的 cron 任务。"
+
+cmd_search() {
+  [ "$#" -gt 0 ] || fail "search 需要关键词"
+  local query="$*"
+  if command -v rg >/dev/null 2>&1; then
+    rg -n -F --glob '*.jsonl' -- "$query" "$STORE"
+  else
+    grep -RFn --include='*.jsonl' -- "$query" "$STORE"
+  fi
 }
+
 cmd_install_launchd() {
+  ensure_dirs
   mkdir -p "$(dirname "$PLIST")"
   cat > "$PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -355,42 +784,55 @@ cmd_install_launchd() {
     <key>StandardOutPath</key><string>$LOG_DIR/launchd.out.log</string>
     <key>StandardErrorPath</key><string>$LOG_DIR/launchd.err.log</string>
     <key>EnvironmentVariables</key><dict>
-        <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>PATH</key><string>$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOME</key><string>$HOME</string>
+        <key>BACKUP_ROOT</key><string>$BACKUP_ROOT</string>
     </dict>
 </dict>
 </plist>
 PLIST_EOF
   launchctl unload "$PLIST" 2>/dev/null || true
   launchctl load "$PLIST" 2>&1 || fail "launchctl load 失败: $PLIST"
-  echo "已安装 launchd: $LABEL (每天 03:17,唤醒补跑)"
-  echo "  手动触发验证: $0 kick"
+  echo "已安装 launchd: ${LABEL}（每天 03:17）"
 }
+
 cmd_uninstall_launchd() {
   launchctl unload "$PLIST" 2>/dev/null || true
   rm -f "$PLIST"
-  echo "已卸载 launchd 任务并删除 plist: $PLIST"
-}
-cmd_kick() {
-  launchctl start "$LABEL" 2>/dev/null || fail "启动失败,任务可能未加载: $LABEL"
-  echo "已触发 $LABEL(异步),等待 6 秒后读日志..."
-  sleep 6
-  echo "--- launchd.err.log 末尾 ---"
-  tail -8 "$LOG_DIR/launchd.err.log" 2>/dev/null || echo "(无)"
-  [ -s "$LOG_DIR/launchd.err.log" ] || true
+  echo "已卸载 launchd: $LABEL"
 }
 
-# ----------------------------- 入口 -------------------------------------------
+cmd_kick() {
+  launchctl start "$LABEL" 2>/dev/null || fail "启动失败，任务可能未加载: $LABEL"
+  echo "已异步触发 ${LABEL}；用 '$SCRIPT_PATH status' 查看结果"
+}
+
+usage() {
+  cat <<EOF
+用法: $0 {run|backup-environment|verify-environment|restore-environment [--apply]|backfill|verify|status|dry-run|search <关键词>|install-launchd|uninstall-launchd|kick}
+
+  run       日常增量备份 session，并扫描小体积配置/skills 附加层
+  backup-environment  备份 Claude Code / Codex 的配置与 skills 白名单
+  verify-environment  校验 latest 环境快照的内容与软链清单
+  restore-environment 默认预览；--apply 恢复 latest，覆盖前保留原文件
+  backfill  一次性吸收 *.old、内置 backup 和旧版 by-week tar.gz
+  verify    核对 session 副本长度，并完整校验 latest 环境快照
+EOF
+}
+
 case "${1:-run}" in
-  run)              cmd_run ;;
-  backfill)         cmd_backfill ;;
-  cleanup-legacy)   cmd_cleanup_legacy ;;
-  dry-run|dry)      cmd_dry_run ;;
-  status)           cmd_status ;;
-  install-cron)     cmd_install_cron ;;
-  uninstall-cron)   cmd_uninstall_cron ;;
-  install-launchd)  cmd_install_launchd ;;
+  run) cmd_run ;;
+  backup-environment) cmd_backup_environment ;;
+  verify-environment) cmd_verify_environment ;;
+  restore-environment) shift; cmd_restore_environment "$@" ;;
+  backfill) cmd_backfill ;;
+  verify) cmd_verify ;;
+  status) cmd_status ;;
+  dry-run|dry) cmd_dry_run ;;
+  search) shift; cmd_search "$@" ;;
+  install-launchd) cmd_install_launchd ;;
   uninstall-launchd) cmd_uninstall_launchd ;;
-  kick)             cmd_kick ;;
-  *) echo "用法: $0 {backfill|run|dry-run|status|install-launchd|kick|uninstall-launchd|cleanup-legacy}"; exit 1 ;;
+  kick) cmd_kick ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 1 ;;
 esac

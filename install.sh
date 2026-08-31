@@ -8,7 +8,7 @@
 #
 # 选项:
 #   -y                  免交互(默认即全自动,兼容用)
-#   --no-run            跳过首次备份(只装脚本 + 定时任务)
+#   --no-run            跳过首次备份/回填(只装脚本 + 定时任务)
 #   --no-launchd        不安装 launchd 定时任务
 #   --target <DIR>      代码安装位置(默认 ~/ai-sessions-backup)
 #   -h, --help          帮助
@@ -44,8 +44,9 @@ die()  { printf '\033[1;31m✗\033[0m %s\n' "$*" >&2; exit 1; }
 # —— 1. 环境检查 ——
 [ "$(uname -s)" = "Darwin" ] || die "目前仅支持 macOS(Linux 适配见 README)"
 command -v rsync >/dev/null 2>&1 || die "缺少 rsync(macOS 自带,若被删请先恢复)"
+command -v shasum >/dev/null 2>&1 || die "缺少 shasum(macOS 自带,用于校验环境快照)"
 [ "${BASH_VERSINFO[0]:-0}" -ge 3 ] || die "bash 版本过低(需 3.2+)"
-info "环境检查通过:macOS + rsync + bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"
+info "环境检查通过:macOS + rsync + shasum + bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"
 
 # —— 2. 安装主脚本(本地仓库优先,否则从 REPO_RAW 下载)——
 mkdir -p "$INSTALL_DIR/bin"
@@ -66,15 +67,15 @@ fi
 chmod +x "$SCRIPT"
 say "主脚本就位: $SCRIPT"
 
-# —— 3. 首次备份(同步镜像 + 全量按周归档)——
+# —— 3. 首次备份(session 历史 + 配置/skills 环境快照)——
 if [ "$DO_RUN" = 1 ]; then
-  info "首次备份:同步 ~/.claude ~/.codex ~/.agents + 全量按周归档"
-  info "  体积较大时可能需几分钟到几十分钟,可随时 Ctrl-C(launchd 会补跑)"
-  if "$SCRIPT" run; then
-    say "首次备份完成"
+  info "首次备份:Claude Code + Codex session JSONL 与配置/skills"
+  info "  若存在旧版 tar.gz,仅本次 backfill 会逐包读取并记录检查点"
+  if "$SCRIPT" backfill && "$SCRIPT" verify; then
+    say "首次备份与核验完成"
   else
-    warn "首次 run 未成功完成(详见 ${BACKUP_ROOT:-$HOME/Backups/ai-sessions}/logs/)"
-    warn "定时任务仍会安装,次日 03:17 自动重试"
+    warn "首次 backfill 未成功完成(详见 ${BACKUP_ROOT:-$HOME/Backups/ai-sessions}/logs/)"
+    warn "可稍后重复执行；已完成的旧归档会由检查点跳过"
   fi
 fi
 
@@ -96,5 +97,10 @@ echo
 echo "  常用命令:"
 echo "    $SCRIPT status              # 查看状态"
 echo "    $SCRIPT dry-run             # 预览"
+echo "    $SCRIPT verify              # 核对 session 与环境快照"
+echo "    $SCRIPT search <关键词>     # 搜索所有历史 session"
+echo "    $SCRIPT backup-environment  # 单独生成环境快照"
+echo "    $SCRIPT restore-environment # 预览环境恢复"
+echo "    $SCRIPT backfill            # 继续一次性历史回填"
 echo "    $SCRIPT kick                # 手动触发一次"
 echo "    $SCRIPT uninstall-launchd   # 卸载定时任务"

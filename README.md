@@ -1,155 +1,192 @@
 # AI Sessions Backup
 
-> Claude Code · Codex CLI · Codex agents 的会话与配置每日自动备份 —— mirror 最新全量 + append-only 按周归档,**历史永不丢失**。
+Claude Code 与 Codex CLI 的本地分层备份：大体积 session 日志使用低成本增量副本，小体积配置与 skills 使用可校验、可回滚的版本快照。
 
-![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Platform: macOS](https://img.shields.io/badge/Platform-macOS-lightgrey.svg)
-![Shell: Bash](https://img.shields.io/badge/Shell-Bash-4EAA25.svg)
+目标是同时解决两个问题：CLI 静默删除历史 session 后仍能搜索取回；本机配置目录被清空后，能从独立路径恢复工作环境。
 
-## 为什么需要它
+## 为什么分成两层
 
-AI 编程工具(Claude Code、Codex CLI)把你的会话历史存在本地 `~/.claude`、`~/.codex`。但这些目录会被工具**自身的清理机制回收**(如只保留最近若干 session),也可能因重装、换机、误删而丢失。本工具给你一张安全网:**只要备份盘还在,所有历史都能拿回来。**
+直接镜像整个 `~/.claude`、`~/.codex` 再按周压缩，会混入插件缓存、浏览器数据、临时文件和运行时，日常任务需要反复扫描、解压和压缩数十 GB。数据性质也不同：session JSONL 通常只追加，配置与 skills 会修改和删除，不能使用同一种保留策略。
 
-核心设计取舍:mirror 负责"恢复最新全量",by-week 归档负责"历史不丢"。归档是 **append-only** 的 —— 工具清理掉的东西,只要它曾经在某次备份时存在过,就永久留在归档里。
+| 层 | 数据 | 策略 |
+|---|---|---|
+| session 日志 | Claude `projects/**/*.jsonl`；Codex `sessions/**/*.jsonl`、`archived_sessions/**/*.jsonl`；少量索引 | `rsync --append`，源端删除或缩短不传播 |
+| 环境附加层 | Claude、Codex、共享 Agents 的配置、agents、commands、hooks、rules、skills、插件注册信息等白名单 | 仅内容变化时创建完整版本；未变化普通文件通过硬链接复用 |
 
-## 特性
+明确不备份 CLI 二进制、插件 cache、Codex `vendor_imports` 上游工作副本、`.git`、虚拟环境、依赖/字节码缓存、socket/FIFO/设备文件、浏览器数据、临时目录、session 数据库和其它可重新生成的运行态内容。外部软链只保留软链本身，不读取也不备份链外目标。
 
-- **两层数据**:`mirror/`(rsync 增量镜像,永远是最新全量)+ `archives/by-week/`(按文件 mtime 的 ISO 周切分,append-only 永久保留)
-- **append-only 归档**:源被工具清理后,旧归档解压 + 叠加当前镜像重打包,**被删文件永久不丢**
-- **三源覆盖**:Claude Code(`~/.claude`)+ Codex CLI(`~/.codex`)+ agents(`~/.agents`)+ `~/.claude.json` 主配置
-- **launchd 调度**:每天 03:17 自动执行,睡眠唤醒后补跑(优于 cron —— cron 睡眠不执行也不补)
-- **幂等**:每周归档旁存指纹(`.meta`),未变化则跳过,重复运行零代价
-- **自适应 rsync**:有 GNU rsync 时启用 `--link-dest` 硬链接日快照;只有系统 openrsync 时跳过日快照,靠 by-week 归档兜历史切点
-- **symlink 友好**:用 `cp -a` 保留 symlink 本身(skills 多为指向目录的链接),换机恢复不断裂
-- **权限收紧**:备份目录与归档均 `700`/`600`
+## 核心保证
 
-## 工作原理
+日常备份使用 `rsync -a --append`，且明确不使用 `--delete`：
 
-```
-~/.claude  ~/.codex  ~/.agents  ~/.claude.json
-            │  rsync --delete(增量同步,最新全量)
-            ▼
-        mirror/  ─────────────►  恢复"最新态"用
-            │  按 mtime 的 ISO 周切分
-            ▼
-   archives/by-week/<YEAR>-W<WW>.tar.gz   ──►  历史,append-only 永久保留
+```text
+源 session 新建        -> 完整复制
+源 session 继续追加    -> 只补目标缺少的尾部
+源 session 长期不变化  -> 不传输文件内容
+源 session 被删除      -> 目标副本保留
+源 session 异常变短    -> 目标较长副本不被截短
 ```
 
-**append-only 合并重建**(某周归档已存在时):
+这正好覆盖“一个 session 很久没有更新，某天恢复对话后继续写入同一个 JSONL”的情况。
 
-1. 解压该周旧归档到临时目录
-2. 叠加当前 mirror 里属于该周的文件(`cp -a`,保留 symlink)
-3. 重新打包覆盖原归档
+日常 `run` 不执行以下操作：
 
-→ 曾经备份过、后被工具清理的文件,**永久保留**在归档里。归档是各周数据的唯一副本,绝不滚动删除。
+- 不创建 tar/zip
+- 不压缩或解压历史
+- 不对 10GB 级 session 全量做 checksum
+- 不维护重复的 mirror、周归档或日快照
+- 不把源端删除传播到备份
 
-## 快速开始
+环境附加层使用独立的不可变快照：
 
-### 一键安装(推荐)
+- 白名单内容没有变化时，不创建新版本。
+- 内容修改或删除时，创建新版本并保留旧版本。
+- 未变化的普通文件使用硬链接复用，避免每个版本重复占用空间。
+- 每个版本包含文件 SHA-256、软链目标清单、创建时间和 Claude/Codex 版本信息。
+- `latest` 校验失败时拒绝恢复；恢复默认只预览，不会直接改写 HOME。
+- `--apply` 不删除目标中的额外文件、不修改 HOME 根目录权限，并把将被覆盖的原文件保存到 `pre-restore/`。
+
+## 目录结构
+
+```text
+~/Backups/ai-sessions/
+├── session-logs/
+│   ├── claude/
+│   │   ├── projects/          # 主 session 与 subagent JSONL，保留原相对路径
+│   │   └── indexes/
+│   └── codex/
+│       ├── sessions/
+│       ├── archived_sessions/
+│       └── indexes/
+├── environment/
+│   ├── latest -> snapshots/<版本>/
+│   ├── snapshots/<版本>/
+│   │   ├── home/              # 可直接恢复到 HOME 的目录结构
+│   │   ├── checksums.sha256
+│   │   ├── symlinks.tsv
+│   │   └── manifest.txt       # CLI 版本与快照元数据
+│   └── pre-restore/           # 恢复覆盖前的原文件
+├── state/
+│   ├── last-success
+│   └── legacy-archives/       # 一次性回填检查点
+└── logs/
+```
+
+备份根目录权限为 `700`。session 可能包含源码和命令输出；环境快照可能包含 `~/.claude.json`、MCP 配置和 `~/.codex/auth.json` 等凭证。它们以原始文件形式保存在本地，因此应启用 FileVault，并确保备份路径只对当前用户可读。
+
+## 安装
 
 ```bash
-# 方式 A:一键 curl|bash
-curl -fsSL https://raw.githubusercontent.com/hanzhangzzz/ai-sessions-backup/main/install.sh | bash
-
-# 方式 B:clone 后安装
+# clone 后安装
 git clone https://github.com/hanzhangzzz/ai-sessions-backup.git
 cd ai-sessions-backup
 ./install.sh
+
+# 或一键安装
+curl -fsSL https://raw.githubusercontent.com/hanzhangzzz/ai-sessions-backup/main/install.sh | bash
 ```
 
-`install.sh` 自动完成:**环境检查 → 安装脚本 → 首次全量备份 → 安装 launchd 定时任务 → 打印状态**。一条命令装完即用。
+安装流程会：安装脚本、执行首次 session 历史回填、创建并校验环境快照、注册每天 03:17 的 launchd 任务。
 
-**选项**:
+常用选项：
 
 | 选项 | 作用 |
 |---|---|
-| `--no-run` | 跳过首次备份(只装脚本 + 定时任务) |
-| `--no-launchd` | 不安装定时任务 |
-| `--target <DIR>` | 指定代码安装位置(默认 `~/ai-sessions-backup`) |
-| `BACKUP_ROOT=/path ./install.sh` | 自定义备份盘位置(环境变量透传) |
+| `--no-run` | 跳过首次 session 回填和环境快照，只安装脚本和定时任务 |
+| `--no-launchd` | 不注册定时任务 |
+| `--target <DIR>` | 指定脚本安装目录，默认 `~/ai-sessions-backup` |
+| `BACKUP_ROOT=/path ./install.sh` | 指定备份根目录 |
 
-> 首次备份体积取决于 `~/.claude` 大小,可能需几分钟到几十分钟;期间可 Ctrl-C,launchd 会在次日 03:17 补跑。
+依赖 macOS、Bash 3.2+、系统自带 `rsync`、`bsdtar` 与 `shasum`。
 
-### 依赖
-
-- **macOS**(用了 BSD 版 `stat -f`、`date -r`、`md5`,以及 launchd)
-- **rsync**:系统自带 openrsync 即可;装 GNU rsync(`brew install rsync`)可额外启用硬链接日快照
-- **bash 3.2+**(macOS 自带即可)
-
-### 手动方式(不想用一键安装时)
+## 命令
 
 ```bash
-git clone https://github.com/hanzhangzzz/ai-sessions-backup.git ~/ai-sessions-backup
-cd ~/ai-sessions-backup
-./bin/backup-ai-sessions.sh dry-run             # 预览
-./bin/backup-ai-sessions.sh run                 # 首次/日常:同步镜像 + 全量按周归档
-./bin/backup-ai-sessions.sh install-launchd     # 装定时任务(每天 03:17)
-./bin/backup-ai-sessions.sh kick                # 手动触发验证
-./bin/backup-ai-sessions.sh status              # 查看状态
+./bin/backup-ai-sessions.sh run
+./bin/backup-ai-sessions.sh status
+./bin/backup-ai-sessions.sh verify
+./bin/backup-ai-sessions.sh backup-environment
+./bin/backup-ai-sessions.sh verify-environment
+./bin/backup-ai-sessions.sh restore-environment
+./bin/backup-ai-sessions.sh search "关键词"
+./bin/backup-ai-sessions.sh backfill
+./bin/backup-ai-sessions.sh install-launchd
+./bin/backup-ai-sessions.sh kick
 ```
-
-## 配置
-
-通过环境变量覆盖默认值(在调用前 `export`,或写进 launchd plist):
-
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `BACKUP_ROOT` | `$HOME/Backups/ai-sessions` | 备份根目录(所有数据落在这) |
-| `RETAIN_SNAPSHOT_DAYS` | `30` | 硬链接日快照保留天数 |
-| `ENABLE_SNAPSHOT` | `1` | `1`=启用日快照(需 GNU rsync),`0`=强制关闭 |
-| `LABEL` | `com.<用户名>.ai-sessions-backup` | launchd 任务标识 |
-
-源目录固定为标准的 `~/.claude` / `~/.codex` / `~/.agents`(可按需在脚本顶部 `*_SRC` 调整)。
-
-## 命令一览
 
 | 命令 | 作用 |
 |---|---|
-| `run` | 日常:同步镜像 + 全量重扫 by-week(默认) |
-| `backfill` | 首次:全量按周回填所有历史归档 |
-| `dry-run` | 预览将备份的内容与周切分(不写盘) |
-| `status` | 查看镜像/归档占用、时间跨度、rsync 模式 |
-| `install-launchd` / `uninstall-launchd` | 安装/卸载 launchd 定时任务 |
-| `kick` | 手动触发 launchd 任务并打印日志尾部 |
-| `install-cron` / `uninstall-cron` | cron 备选(不推荐,睡眠不补跑) |
-| `cleanup-legacy` | 清理旧的全量快照归档(从老版本迁移后用) |
+| `run` | 日常增量同步 session，并在环境变化时创建新快照；默认命令 |
+| `status` | 查看 session 数量、两层占用、环境版本和旧归档回填进度 |
+| `verify` | 核对陈旧 session 均有不短于源文件的备份，并完整校验最新环境快照 |
+| `backup-environment` | 单独扫描配置与 skills；无变化时不创建版本 |
+| `verify-environment` | 用 SHA-256 和软链清单校验最新环境快照 |
+| `restore-environment` | 默认预览恢复差异；加 `--apply` 才写入 |
+| `search <关键词>` | 用 `rg`（无 `rg` 时用 `grep`）搜索全部 JSONL |
+| `backfill` | 一次性吸收 `*.old`、CLI 内置 backup、旧 mirror 与旧版周归档 |
+| `dry-run` | 查看数据范围和数量，不写入 |
+| `install-launchd` / `uninstall-launchd` | 安装或卸载每日任务 |
+| `kick` | 异步触发已安装的 launchd 任务 |
 
-## 恢复
+## 从旧版迁移
 
-- **最新全量**:直接从 `mirror/` 复制回(`mirror/claude-code` → `~/.claude`,`mirror/codex-cli` → `~/.codex`,`mirror/agents` → `~/.agents`)
-- **某周的历史**:解压 `archives/by-week/<YEAR>-W<WW>.tar.gz`
-- **某个已被工具清理的会话**:它一定还在某个 by-week 归档里(append-only 保留)—— 解压对应周即可找回
+旧版 `mirror/` 和 `archives/by-week/*.tar.gz` 里可能有源目录已经删除的 session，因此不能直接删。
 
-## 默认排除
+```bash
+./bin/backup-ai-sessions.sh backfill
+./bin/backup-ai-sessions.sh verify
+./bin/backup-ai-sessions.sh status
+```
 
-可重建 / 巨体积 / 运行态缓存会被排除:`plugins/`、`cache/`、`telemetry/`、`shell-snapshots/`、`node_modules`、`.git/`、`*.sock` 等。完整清单见脚本顶部 `CLAUDE_EXCLUDES` / `CODEX_EXCLUDES` / `AGENTS_EXCLUDES`。
+`backfill` 会逐个读取旧 tar.gz，只提取 JSONL，并在 `state/legacy-archives/` 写入按归档大小识别的检查点。中断后可重复执行；已完成且未变化的归档会跳过。这个过程可能短时消耗 CPU 和临时磁盘，但只发生一次，日常 `run` 永远不会再读取旧 tar。
 
-> ⚠️ **纳入了 `auth.json`(登录态)与 Claude 的 `backup/` 历史安全网**。目录与归档权限已收紧到 `700`/`600`,请务必妥善保管备份盘。
+确认全部旧归档回填完成、关键历史可搜索、日常任务真实运行成功后，再人工删除旧 `mirror/`、`archives/` 和顶层 `snapshots/`。这里的顶层旧目录不包括新的 `environment/snapshots/`。脚本不提供自动清理命令，避免在迁移尚未验证时误删唯一历史副本。
 
-## 平台支持
+## 搜索与恢复
 
-- **macOS**:完整支持(launchd + BSD 工具链)
-- **Linux / WSL**:核心(rsync + tar + find)可工作,但需适配:
-  - `launchd` → `cron` 或 `systemd timer`(脚本已内置 `install-cron`)
-  - BSD 标志需替换:`stat -f '%m'` → `stat -c '%Y'`、`date -r <ts>` → `date -d @<ts>`、`md5 -q` → `md5sum`
-  - 欢迎提 PR 做跨平台抽象。
+搜索：
 
-## 已知特性与限制
+```bash
+./bin/backup-ai-sessions.sh search "记得的关键词"
+```
 
-- **run 墙钟可达 1–4 小时**:根因是**凌晨电脑睡眠挂起 launchd 进程**(非脚本性能问题)。实测扫描万级文件 < 1 分钟,睡眠恢复后会完整跑完,数据零影响。勿误判为性能问题。
-- **≤24h 滞后**:定时每日一次,当天新建的会话次日才进归档。
-- **openrsync 限制**:系统自带 openrsync 的 `--link-dest` 有 bug,此时跳过日快照,由 by-week 归档提供历史切点。
-- **按 mtime 周切分**:归档按文件**最后修改时间**(非创建/开始时间)的 ISO 周组织;跨周更新的会话整文件归入最后修改那周。
+也可以直接搜索：
 
-## 安全须知
+```bash
+rg -n "关键词" ~/Backups/ai-sessions/session-logs
+```
 
-- 备份**含 `auth.json` 等登录凭证 + 全部会话内容**,等同你的登录态副本
-- 备份盘务必妥善保管(磁盘加密 / 物理安全);弃用前物理销毁或安全擦除
-- **切勿把 `mirror/`、`archives/`、`logs/` 提交进 git**(见 `.gitignore`)
+恢复单个 session 时，把对应 JSONL 复制回原工具的相对路径。恢复前先退出对应 CLI，并保留当前文件副本；脚本不会自动批量覆盖仍在写入的 session。
 
-## 贡献
+恢复配置与 skills 时，先退出 Claude Code 和 Codex，再执行：
 
-欢迎 Issue / PR。值得做的方向:Linux 跨平台适配、更多 AI 工具源、一键恢复脚本、归档完整性自检。
+```bash
+# 先校验备份并只读预览差异
+./bin/backup-ai-sessions.sh verify-environment
+./bin/backup-ai-sessions.sh restore-environment
+
+# 确认预览后一次恢复 latest
+./bin/backup-ai-sessions.sh restore-environment --apply
+```
+
+恢复不会删除 HOME 中快照没有的文件。被覆盖的当前文件会自动保存到 `environment/pre-restore/<恢复时间>/`。CLI 二进制和插件缓存不在备份内；`environment/latest/manifest.txt` 记录备份时可检测到的版本，必要时据此重新安装。登录凭证即使恢复，也可能因过期或服务端撤销而需要重新登录。外部软链目标未备份，恢复后允许保持失效。
+
+## 边界
+
+- 每天执行一次意味着最长约 24 小时的观察窗口；尚未跑过备份就被创建并删除的 session 无法恢复。
+- `--append` 基于 session JSONL 的追加写语义。如果未来 CLI 改为原地重写同一 session 文件，应先调整策略。
+- session 校验比较路径与字节数，不读取全部 10GB 级内容做 checksum，因此不会证明每个 session 字节都相同；小体积环境层则做完整 SHA-256 校验。
+- 源文件正在写入时，当前运行可能只复制到某个完整前缀；下一次运行会继续补齐。
+- 同一物理磁盘的不同路径能防 CLI 误删和源目录损坏，不能防整盘损坏、整机丢失或磁盘被整体抹除；需要覆盖这些风险时仍应增加异盘或异机副本。
+
+## 测试
+
+```bash
+bash -n bin/backup-ai-sessions.sh install.sh tests/test_backup.sh
+tests/test_backup.sh
+```
+
+测试覆盖：休眠 session 恢复追加、源端删除与缩短保留、环境白名单与缓存/特殊文件排除、外部软链不解引用、无变化不建版本、硬链接复用、配置修改/删除的历史版本、目录权限保真、完整性损坏拦截、恢复预览、临时 HOME 真实恢复、覆盖前留档、旧 tar 回填检查点和搜索。
 
 ## 许可证
 
